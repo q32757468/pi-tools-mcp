@@ -1,4 +1,5 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import type { ThinkingLevel } from "@earendil-works/pi-agent-core";
@@ -9,6 +10,32 @@ const __dirname = path.dirname(__filename);
 
 /** Root directory of the pi-tools-mcp package (works from both src/ and dist/). */
 export const PROJECT_ROOT = path.resolve(__dirname, "..");
+
+function readPackageVersion(): string {
+  try {
+    const pkgPath = path.join(PROJECT_ROOT, "package.json");
+    const pkg = JSON.parse(readFileSync(pkgPath, "utf-8")) as { version?: unknown };
+    if (typeof pkg.version === "string" && pkg.version.trim().length > 0) {
+      return pkg.version.trim();
+    }
+  } catch {
+    // Fall back when package.json cannot be read.
+  }
+  return "0.1.0";
+}
+
+/** Package version read dynamically from package.json. */
+export const PACKAGE_VERSION = readPackageVersion();
+
+/** User-level persistent data directory (persists across npx runs). */
+export function getDefaultUserDataDir(): string {
+  return path.join(homedir(), ".pi-tools-mcp");
+}
+
+/** Default persistent plugins directory when not overridden by config, env, or CLI flags. */
+export function getDefaultPluginsDir(): string {
+  return path.join(getDefaultUserDataDir(), "plugins");
+}
 
 export interface ImageResizeConfig {
   /** Whether read tool and tool results automatically resize oversized images. Default: true */
@@ -146,10 +173,10 @@ const VALID_THINKING_LEVELS: ReadonlySet<ThinkingLevel> = new Set([
   "max",
 ]);
 
-export function createDefaultConfig(baseDir = PROJECT_ROOT): PiMcpConfig {
+export function createDefaultConfig(baseDir?: string): PiMcpConfig {
   return {
     cwd: process.cwd(),
-    pluginsDir: path.resolve(baseDir, "plugins"),
+    pluginsDir: baseDir ? path.resolve(baseDir, "plugins") : getDefaultPluginsDir(),
     modelContext: {
       provider: "configured",
       modelId: "configured-default",
@@ -201,10 +228,12 @@ function asNonNegativeInt(value: unknown, fallback: number): number {
     : fallback;
 }
 
-function resolveMaybeRelative(targetPath: string, baseDir: string): string {
-  if (targetPath.startsWith("~/")) {
-    const home = process.env.HOME;
-    if (home) return path.resolve(home, targetPath.slice(2));
+export function resolveMaybeRelative(targetPath: string, baseDir: string): string {
+  if (targetPath === "~") {
+    return path.resolve(homedir());
+  }
+  if (targetPath.startsWith("~/") || targetPath.startsWith("~\\")) {
+    return path.resolve(homedir(), targetPath.slice(2));
   }
   return path.isAbsolute(targetPath) ? path.resolve(targetPath) : path.resolve(baseDir, targetPath);
 }
@@ -212,7 +241,7 @@ function resolveMaybeRelative(targetPath: string, baseDir: string): string {
 export function resolveConfigFilePath(explicitPath?: string): string | undefined {
   const candidate = explicitPath ?? process.env.PI_MCP_CONFIG;
   if (candidate) {
-    const resolved = path.resolve(process.cwd(), candidate);
+    const resolved = resolveMaybeRelative(candidate, process.cwd());
     if (!existsSync(resolved)) {
       throw new Error(`Config file not found: ${resolved}`);
     }
@@ -222,6 +251,11 @@ export function resolveConfigFilePath(explicitPath?: string): string | undefined
   const cwdDefault = path.resolve(process.cwd(), "pi-mcp.config.json");
   if (existsSync(cwdDefault)) {
     return cwdDefault;
+  }
+
+  const userDefault = path.join(getDefaultUserDataDir(), "pi-mcp.config.json");
+  if (existsSync(userDefault)) {
+    return userDefault;
   }
 
   const projectDefault = path.resolve(PROJECT_ROOT, "pi-mcp.config.json");
@@ -234,8 +268,8 @@ export function resolveConfigFilePath(explicitPath?: string): string | undefined
 
 export function loadConfig(options: LoadConfigOptions = {}): LoadedConfig {
   const configPath = resolveConfigFilePath(options.configPath);
-  const configBaseDir = configPath ? path.dirname(configPath) : PROJECT_ROOT;
-  const defaults = createDefaultConfig(configBaseDir);
+  const configBaseDir = configPath ? path.dirname(configPath) : process.cwd();
+  const defaults = createDefaultConfig();
 
   let raw: PartialPiMcpConfig = {};
   if (configPath) {
@@ -370,9 +404,9 @@ export function loadConfig(options: LoadConfigOptions = {}): LoadedConfig {
 }
 
 export function writeDefaultConfigFile(targetPath: string): void {
-  const defaults = createDefaultConfig(path.dirname(targetPath));
+  const defaults = createDefaultConfig();
   const serializable: PartialPiMcpConfig = {
-    pluginsDir: "./plugins",
+    pluginsDir: "~/.pi-tools-mcp/plugins",
     modelContext: defaults.modelContext,
     bash: {
       exposeSessionEnvironment: defaults.bash.exposeSessionEnvironment,

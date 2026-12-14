@@ -2,15 +2,15 @@ import assert from "node:assert/strict";
 import { execFile, spawn } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, it } from "node:test";
 import { promisify } from "node:util";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
-import { createDefaultConfig, loadConfig, PROJECT_ROOT } from "./config.js";
-import { startHttpServer } from "./mcp-server.js";
+import { createDefaultConfig, getDefaultPluginsDir, loadConfig, PACKAGE_VERSION, PROJECT_ROOT } from "./config.js";
+import { SERVER_INFO, startHttpServer } from "./mcp-server.js";
 import { PluginManager } from "./plugin-manager.js";
 import { PiToolRuntime } from "./runtime.js";
 
@@ -649,5 +649,35 @@ export default function (pi: ExtensionAPI) {
     ]);
     assert.match(removeOut.stdout, /Removed plugin/);
     assert.equal(existsSync(path.join(pluginsDir, "extensions", "sample-ext.ts")), false);
+  });
+
+  it("syncs package version and uses persistent default pluginsDir and cwd-based init-config for npx", async () => {
+    const pkg = JSON.parse(readFileSync(path.join(PROJECT_ROOT, "package.json"), "utf-8")) as { version: string };
+    assert.equal(PACKAGE_VERSION, pkg.version);
+    assert.equal(SERVER_INFO.version, pkg.version);
+
+    const cliPath = path.join(PROJECT_ROOT, "dist", "cli.js");
+    const versionOut = await execFileAsync(process.execPath, [cliPath, "--version"]);
+    assert.equal(versionOut.stdout.trim(), pkg.version);
+
+    const expectedDefaultPluginsDir = path.join(homedir(), ".pi-tools-mcp", "plugins");
+    assert.equal(getDefaultPluginsDir(), expectedDefaultPluginsDir);
+    assert.equal(createDefaultConfig().pluginsDir, expectedDefaultPluginsDir);
+
+    const tempDir = createTempDir("pi-mcp-initcfg-");
+    cleanupPaths.push(tempDir);
+
+    await execFileAsync(process.execPath, [cliPath, "init-config"], { cwd: tempDir });
+    const generatedPath = path.join(tempDir, "pi-mcp.config.json");
+    assert.ok(existsSync(generatedPath));
+
+    const loadedGenerated = loadConfig({ configPath: generatedPath });
+    assert.equal(loadedGenerated.config.pluginsDir, expectedDefaultPluginsDir);
+
+    const partialPath = path.join(tempDir, "partial.json");
+    writeFileSync(partialPath, JSON.stringify({ modelContext: { contextWindow: 100_000 } }), "utf-8");
+    const loadedPartial = loadConfig({ configPath: partialPath });
+    assert.equal(loadedPartial.config.pluginsDir, expectedDefaultPluginsDir);
+    assert.equal(loadedPartial.config.modelContext.contextWindow, 100_000);
   });
 });

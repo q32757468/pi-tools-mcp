@@ -9,12 +9,12 @@ import {
   isInitializeRequest,
   ListToolsRequestSchema,
 } from "@modelcontextprotocol/sdk/types.js";
-import type { HttpServerConfig } from "./config.js";
+import { type HttpServerConfig, PACKAGE_VERSION } from "./config.js";
 import type { PiToolRuntime } from "./runtime.js";
 
 export const SERVER_INFO = {
   name: "pi-tools-mcp",
-  version: "0.1.0",
+  version: PACKAGE_VERSION,
 };
 
 export function createMcpServer(runtime: PiToolRuntime): Server {

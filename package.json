@@ -2,15 +2,42 @@
   "name": "pi-tools-mcp",
   "version": "0.1.0",
   "description": "MCP server exposing Pi Agent's built-in tools and community tool plugin ecosystem",
+  "license": "MIT",
   "type": "module",
   "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
   "bin": {
     "pi-tools-mcp": "./dist/cli.js"
   },
+  "files": [
+    "dist",
+    "!dist/**/*.test.*",
+    "README.md"
+  ],
+  "engines": {
+    "node": ">=22.19.0"
+  },
+  "keywords": [
+    "mcp",
+    "model-context-protocol",
+    "pi-agent",
+    "pi-coding-agent",
+    "coding-agent",
+    "tools"
+  ],
   "scripts": {
-    "build": "tsc",
+    "build": "tsc && node -e \"try { require('node:fs').chmodSync('dist/cli.js', 0o755); } catch {}\"",
+    "build:publish": "node -e \"require('node:fs').rmSync('dist', { recursive: true, force: true })\" && tsc -p tsconfig.build.json && node -e \"try { require('node:fs').chmodSync('dist/cli.js', 0o755); } catch {}\"",
     "start": "node dist/cli.js",
-    "test": "npm run build && node --test dist/**/*.test.js"
+    "test": "npm run build && node --test \"dist/**/*.test.js\"",
+    "prepack": "npm run build:publish",
+    "prepublishOnly": "npm test"
   },
   "dependencies": {
     "@earendil-works/pi-agent-core": "^1.10.0",

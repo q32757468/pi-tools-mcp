@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import path from "node:path";
-import { loadConfig, PROJECT_ROOT, writeDefaultConfigFile } from "./config.js";
+import { loadConfig, PACKAGE_VERSION, resolveMaybeRelative, writeDefaultConfigFile } from "./config.js";
 import { runStdioServer, startHttpServer } from "./mcp-server.js";
 import { PluginManager } from "./plugin-manager.js";
 import { PiToolRuntime } from "./runtime.js";
@@ -34,12 +34,12 @@ Usage:
   pi-tools-mcp remove <name|source>       Remove an installed plugin from pluginsDir
   pi-tools-mcp update [source]            Update installed npm/git plugins
   pi-tools-mcp list                       List installed plugins and exposed MCP tools
-  pi-tools-mcp init-config [path]         Write default pi-mcp.config.json
+  pi-tools-mcp init-config [path]         Write default pi-mcp.config.json (default: ./pi-mcp.config.json)
 
 Server Options:
   -c, --config <path>       Path to config JSON (or set PI_MCP_CONFIG)
       --cwd <path>          Working directory for tools (or set PI_MCP_CWD)
-      --plugins-dir <path>  Designated plugins directory (or set PI_MCP_PLUGINS_DIR)
+      --plugins-dir <path>  Plugins directory (default: ~/.pi-tools-mcp/plugins, or PI_MCP_PLUGINS_DIR)
       --http                Run Streamable HTTP transport instead of stdio
       --stdio               Run stdio transport (default)
       --host <host>         HTTP bind hostname (default: 127.0.0.1)
@@ -167,15 +167,14 @@ async function main(): Promise<void> {
   }
 
   if (args.version) {
-    process.stdout.write("0.1.0\n");
+    process.stdout.write(`${PACKAGE_VERSION}\n`);
     return;
   }
 
   if (args.command === "init-config") {
-    const targetPath = path.resolve(
-      process.cwd(),
-      args.positionals[0] ?? path.join(PROJECT_ROOT, "pi-mcp.config.json"),
-    );
+    const targetPath = args.positionals[0]
+      ? resolveMaybeRelative(args.positionals[0], process.cwd())
+      : path.resolve(process.cwd(), "pi-mcp.config.json");
     writeDefaultConfigFile(targetPath);
     process.stdout.write(`Wrote config file: ${targetPath}\n`);
     return;
