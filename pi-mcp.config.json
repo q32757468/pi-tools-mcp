@@ -1,0 +1,39 @@
+{
+  "pluginsDir": "./plugins",
+  "modelContext": {
+    "provider": "configured",
+    "modelId": "configured-default",
+    "modelName": "Configured Model",
+    "contextWindow": 200000,
+    "maxTokens": 16384,
+    "thinkingLevel": "medium",
+    "supportsImages": true,
+    "simulatedUsedTokens": 0,
+    "imageResize": {
+      "autoResize": true,
+      "maxWidth": 2000,
+      "maxHeight": 2000,
+      "maxBytes": 4718592,
+      "jpegQuality": 80
+    }
+  },
+  "bash": {
+    "exposeSessionEnvironment": true
+  },
+  "outputLimits": {
+    "maxLines": 2000,
+    "maxBytes": 51200
+  },
+  "plugins": {
+    "allowToolCallHooks": true,
+    "allowToolOverrides": true,
+    "includeInactiveExtensionTools": true,
+    "additionalExtensionPaths": []
+  },
+  "http": {
+    "host": "127.0.0.1",
+    "port": 3000,
+    "path": "/mcp",
+    "stateless": false
+  }
+}

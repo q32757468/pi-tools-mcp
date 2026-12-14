@@ -1,0 +1,295 @@
+#!/usr/bin/env node
+import path from "node:path";
+import { loadConfig, PROJECT_ROOT, writeDefaultConfigFile } from "./config.js";
+import { runStdioServer, startHttpServer } from "./mcp-server.js";
+import { PluginManager } from "./plugin-manager.js";
+import { PiToolRuntime } from "./runtime.js";
+
+interface ParsedArgs {
+  command: string;
+  positionals: string[];
+  configPath?: string;
+  cwd?: string;
+  pluginsDir?: string;
+  http: boolean;
+  stdio: boolean;
+  httpHost?: string;
+  httpPort?: number;
+  httpPath?: string;
+  stateless?: boolean;
+  link: boolean;
+  skipDeps: boolean;
+  help: boolean;
+  version: boolean;
+}
+
+const KNOWN_COMMANDS = new Set(["serve", "install", "remove", "update", "list", "init-config"]);
+
+function printHelp(): void {
+  const helpText = `pi-tools-mcp — MCP server exposing Pi Agent's built-in tools & community tool plugins
+
+Usage:
+  pi-tools-mcp [serve] [options]          Start MCP server (default: stdio)
+  pi-tools-mcp install <source> [opts]    Install a community plugin into pluginsDir
+  pi-tools-mcp remove <name|source>       Remove an installed plugin from pluginsDir
+  pi-tools-mcp update [source]            Update installed npm/git plugins
+  pi-tools-mcp list                       List installed plugins and exposed MCP tools
+  pi-tools-mcp init-config [path]         Write default pi-mcp.config.json
+
+Server Options:
+  -c, --config <path>       Path to config JSON (or set PI_MCP_CONFIG)
+      --cwd <path>          Working directory for tools (or set PI_MCP_CWD)
+      --plugins-dir <path>  Designated plugins directory (or set PI_MCP_PLUGINS_DIR)
+      --http                Run Streamable HTTP transport instead of stdio
+      --stdio               Run stdio transport (default)
+      --host <host>         HTTP bind hostname (default: 127.0.0.1)
+      --port <port>         HTTP port (default: 3000)
+      --path <path>         HTTP MCP endpoint path (default: /mcp)
+      --stateless           Enable stateless Streamable HTTP mode
+  -h, --help                Show help
+  -v, --version             Show version
+
+Install Options:
+      --link                Link external local path in settings.json instead of copying
+      --skip-deps           Skip running npm install for copied local plugin dirs
+
+Plugin Sources:
+  npm:@scope/pi-plugin[@version]
+  git:github.com/user/repo[@ref]
+  https://github.com/user/repo
+  ./local-tool.ts | ./local-plugin-dir
+`;
+  process.stderr.write(helpText);
+}
+
+function parseCliArgs(argv: string[]): ParsedArgs {
+  const result: ParsedArgs = {
+    command: "serve",
+    positionals: [],
+    http: false,
+    stdio: false,
+    link: false,
+    skipDeps: false,
+    help: false,
+    version: false,
+  };
+
+  let commandAssigned = false;
+
+  const takeValue = (index: number, flag: string): { value: string; nextIndex: number } => {
+    const val = argv[index + 1];
+    if (!val || val.startsWith("-")) {
+      throw new Error(`Missing value for ${flag}`);
+    }
+    return { value: val, nextIndex: index + 1 };
+  };
+
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
+    if (arg === "-h" || arg === "--help") {
+      result.help = true;
+    } else if (arg === "-v" || arg === "--version") {
+      result.version = true;
+    } else if (arg === "-c" || arg === "--config") {
+      const taken = takeValue(i, arg);
+      result.configPath = taken.value;
+      i = taken.nextIndex;
+    } else if (arg.startsWith("--config=")) {
+      result.configPath = arg.slice("--config=".length);
+    } else if (arg === "--cwd") {
+      const taken = takeValue(i, arg);
+      result.cwd = taken.value;
+      i = taken.nextIndex;
+    } else if (arg.startsWith("--cwd=")) {
+      result.cwd = arg.slice("--cwd=".length);
+    } else if (arg === "--plugins-dir") {
+      const taken = takeValue(i, arg);
+      result.pluginsDir = taken.value;
+      i = taken.nextIndex;
+    } else if (arg.startsWith("--plugins-dir=")) {
+      result.pluginsDir = arg.slice("--plugins-dir=".length);
+    } else if (arg === "--http") {
+      result.http = true;
+    } else if (arg === "--stdio") {
+      result.stdio = true;
+    } else if (arg === "--host") {
+      const taken = takeValue(i, arg);
+      result.httpHost = taken.value;
+      i = taken.nextIndex;
+    } else if (arg.startsWith("--host=")) {
+      result.httpHost = arg.slice("--host=".length);
+    } else if (arg === "--port") {
+      const taken = takeValue(i, arg);
+      const parsed = Number(taken.value);
+      if (!Number.isInteger(parsed) || parsed <= 0 || parsed > 65535) {
+        throw new Error(`Invalid port: ${taken.value}`);
+      }
+      result.httpPort = parsed;
+      i = taken.nextIndex;
+    } else if (arg.startsWith("--port=")) {
+      const raw = arg.slice("--port=".length);
+      const parsed = Number(raw);
+      if (!Number.isInteger(parsed) || parsed <= 0 || parsed > 65535) {
+        throw new Error(`Invalid port: ${raw}`);
+      }
+      result.httpPort = parsed;
+    } else if (arg === "--path") {
+      const taken = takeValue(i, arg);
+      result.httpPath = taken.value;
+      i = taken.nextIndex;
+    } else if (arg.startsWith("--path=")) {
+      result.httpPath = arg.slice("--path=".length);
+    } else if (arg === "--stateless") {
+      result.stateless = true;
+    } else if (arg === "--link") {
+      result.link = true;
+    } else if (arg === "--skip-deps") {
+      result.skipDeps = true;
+    } else if (arg.startsWith("-")) {
+      throw new Error(`Unknown option: ${arg}`);
+    } else if (!commandAssigned && KNOWN_COMMANDS.has(arg)) {
+      result.command = arg;
+      commandAssigned = true;
+    } else {
+      result.positionals.push(arg);
+    }
+  }
+
+  return result;
+}
+
+async function main(): Promise<void> {
+  const args = parseCliArgs(process.argv.slice(2));
+
+  if (args.help) {
+    printHelp();
+    return;
+  }
+
+  if (args.version) {
+    process.stdout.write("0.1.0\n");
+    return;
+  }
+
+  if (args.command === "init-config") {
+    const targetPath = path.resolve(
+      process.cwd(),
+      args.positionals[0] ?? path.join(PROJECT_ROOT, "pi-mcp.config.json"),
+    );
+    writeDefaultConfigFile(targetPath);
+    process.stdout.write(`Wrote config file: ${targetPath}\n`);
+    return;
+  }
+
+  const { config } = loadConfig({
+    configPath: args.configPath,
+    cwd: args.cwd,
+    pluginsDir: args.pluginsDir,
+    httpHost: args.httpHost,
+    httpPort: args.httpPort,
+    httpPath: args.httpPath,
+    stateless: args.stateless,
+  });
+
+  if (args.command === "install") {
+    const source = args.positionals[0];
+    if (!source) {
+      throw new Error("Usage: pi-tools-mcp install <source>");
+    }
+    const pm = new PluginManager(config.cwd, config.pluginsDir);
+    const installed = await pm.install(source, { link: args.link, skipDeps: args.skipDeps });
+    process.stdout.write(
+      `Installed plugin (${installed.kind}): ${installed.source}${installed.installedPath ? ` -> ${installed.installedPath}` : ""}\n`,
+    );
+    return;
+  }
+
+  if (args.command === "remove") {
+    const target = args.positionals[0];
+    if (!target) {
+      throw new Error("Usage: pi-tools-mcp remove <name|source>");
+    }
+    const pm = new PluginManager(config.cwd, config.pluginsDir);
+    const removed = await pm.remove(target);
+    if (!removed) {
+      throw new Error(`Plugin not found in ${config.pluginsDir}: ${target}`);
+    }
+    process.stdout.write(`Removed plugin: ${target}\n`);
+    return;
+  }
+
+  if (args.command === "update") {
+    const pm = new PluginManager(config.cwd, config.pluginsDir);
+    await pm.update(args.positionals[0]);
+    process.stdout.write("Plugin update complete.\n");
+    return;
+  }
+
+  if (args.command === "list") {
+    const pm = new PluginManager(config.cwd, config.pluginsDir);
+    const listing = pm.list();
+    const runtime = new PiToolRuntime(config);
+    await runtime.initialize();
+    const tools = runtime.listToolSummary();
+    await runtime.dispose();
+
+    process.stdout.write(`Plugins directory: ${listing.pluginsDir}\n`);
+    process.stdout.write(`Workspace cwd:     ${config.cwd}\n\n`);
+
+    process.stdout.write("Configured packages (settings.json):\n");
+    if (listing.packages.length === 0) {
+      process.stdout.write("  (none)\n");
+    } else {
+      for (const pkg of listing.packages) {
+        process.stdout.write(`  - ${pkg.source}${pkg.installedPath ? ` (${pkg.installedPath})` : " (not installed)"}\n`);
+      }
+    }
+
+    process.stdout.write("\nLocal extensions (pluginsDir/extensions):\n");
+    if (listing.localExtensions.length === 0) {
+      process.stdout.write("  (none)\n");
+    } else {
+      for (const ext of listing.localExtensions) {
+        process.stdout.write(`  - ${ext.name} [${ext.kind}] (${ext.path})\n`);
+      }
+    }
+
+    process.stdout.write("\nExposed MCP tools:\n");
+    for (const tool of tools) {
+      process.stdout.write(`  - ${tool.name} [${tool.isBuiltin ? "builtin" : `plugin:${tool.source}`}]\n`);
+    }
+    return;
+  }
+
+  // "serve"
+  if (args.http && args.stdio) {
+    throw new Error("Cannot combine --http and --stdio");
+  }
+
+  const runtime = new PiToolRuntime(config);
+  await runtime.initialize();
+
+  if (args.http) {
+    const running = await startHttpServer(runtime, config.http);
+    console.error(
+      `[pi-tools-mcp] HTTP server listening at ${running.url} (mode=${config.http.stateless ? "stateless" : "stateful"}, cwd=${config.cwd}, pluginsDir=${config.pluginsDir})`,
+    );
+
+    const shutdown = async () => {
+      await running.close().catch(() => {});
+      await runtime.dispose().catch(() => {});
+      process.exit(0);
+    };
+    process.once("SIGINT", () => void shutdown());
+    process.once("SIGTERM", () => void shutdown());
+    return;
+  }
+
+  await runStdioServer(runtime);
+}
+
+main().catch((error) => {
+  const message = error instanceof Error ? error.message : String(error);
+  console.error(`[pi-tools-mcp] Error: ${message}`);
+  process.exit(1);
+});
