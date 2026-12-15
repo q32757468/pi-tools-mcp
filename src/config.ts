@@ -403,7 +403,494 @@ export function loadConfig(options: LoadConfigOptions = {}): LoadedConfig {
   return { config, configPath };
 }
 
-export function writeDefaultConfigFile(targetPath: string): void {
+export interface ConfigValidationResult {
+  valid: boolean;
+  configPath?: string;
+  errors: string[];
+  warnings: string[];
+}
+
+export interface WriteDefaultConfigOptions {
+  /** Overwrite the target file if it already exists. Default: false */
+  force?: boolean;
+}
+
+const THINKING_LEVEL_VALUES: ThinkingLevel[] = [
+  "off",
+  "minimal",
+  "low",
+  "medium",
+  "high",
+  "xhigh",
+  "max",
+];
+
+/** JSON Schema (Draft 2020-12) describing all supported pi-mcp.config.json fields. */
+export const CONFIG_JSON_SCHEMA = {
+  $schema: "https://json-schema.org/draft/2020-12/schema",
+  $id: "https://github.com/pi-tools-mcp/pi-mcp.config.schema.json",
+  title: "pi-tools-mcp Configuration",
+  description:
+    "Configuration file for pi-tools-mcp (pi-mcp.config.json). Lookup order: --config / PI_MCP_CONFIG -> ./pi-mcp.config.json -> ~/.pi-tools-mcp/pi-mcp.config.json -> built-in defaults.",
+  type: "object",
+  additionalProperties: false,
+  properties: {
+    $schema: {
+      type: "string",
+      description: "Optional JSON Schema reference for editor validation and autocomplete.",
+    },
+    cwd: {
+      type: "string",
+      description:
+        "Default workspace directory for built-in tools and extension ctx.cwd. Overridden by --cwd or PI_MCP_CWD. Defaults to process.cwd().",
+    },
+    pluginsDir: {
+      type: "string",
+      default: "~/.pi-tools-mcp/plugins",
+      description:
+        "Dedicated directory where community plugins (npm, git, extensions) are stored and loaded from. Overridden by --plugins-dir or PI_MCP_PLUGINS_DIR.",
+    },
+    modelContext: {
+      type: "object",
+      additionalProperties: false,
+      description:
+        "Synthetic model/context metadata passed to read image processing, bash PI_* env vars, and extension ctx.model / ctx.getContextUsage().",
+      properties: {
+        provider: {
+          type: "string",
+          default: "configured",
+          description: "Provider ID exposed to tools via ctx.model.provider / PI_PROVIDER.",
+        },
+        modelId: {
+          type: "string",
+          default: "configured-default",
+          description: "Model ID exposed to tools via ctx.model.id / PI_MODEL.",
+        },
+        modelName: {
+          type: "string",
+          default: "Configured Model",
+          description: "Human-readable model name exposed via ctx.model.name.",
+        },
+        contextWindow: {
+          type: "integer",
+          minimum: 1,
+          default: 200000,
+          description: "Context window size in tokens exposed via ctx.model.contextWindow & ctx.getContextUsage().",
+        },
+        maxTokens: {
+          type: "integer",
+          minimum: 1,
+          default: 16384,
+          description: "Max output tokens exposed via ctx.model.maxTokens.",
+        },
+        thinkingLevel: {
+          type: "string",
+          enum: THINKING_LEVEL_VALUES,
+          default: "medium",
+          description: "Thinking level exposed via ctx.thinkingLevel & PI_REASONING_LEVEL.",
+        },
+        supportsImages: {
+          type: "boolean",
+          default: true,
+          description: "Whether the downstream model accepts image inputs.",
+        },
+        simulatedUsedTokens: {
+          type: "integer",
+          minimum: 0,
+          default: 0,
+          description: "Simulated used tokens reported by ctx.getContextUsage().",
+        },
+        imageResize: {
+          type: "object",
+          additionalProperties: false,
+          description: "Image resize profile used when resizing oversized images.",
+          properties: {
+            autoResize: {
+              type: "boolean",
+              default: true,
+              description: "Whether read tool and tool results automatically resize oversized images.",
+            },
+            maxWidth: {
+              type: "integer",
+              minimum: 1,
+              default: 2000,
+              description: "Maximum image width in pixels.",
+            },
+            maxHeight: {
+              type: "integer",
+              minimum: 1,
+              default: 2000,
+              description: "Maximum image height in pixels.",
+            },
+            maxBytes: {
+              type: "integer",
+              minimum: 1,
+              default: Math.floor(4.5 * 1024 * 1024),
+              description: "Maximum base64 payload size in bytes (default: 4.5 MiB).",
+            },
+            jpegQuality: {
+              type: "integer",
+              minimum: 1,
+              maximum: 100,
+              default: 80,
+              description: "JPEG compression quality (1-100).",
+            },
+          },
+        },
+      },
+    },
+    bash: {
+      type: "object",
+      additionalProperties: false,
+      description: "Shell tool settings for bash/powershell.",
+      properties: {
+        shellPath: {
+          type: "string",
+          description: "Explicit shell executable path (e.g. /bin/bash). Omit to use Pi's default shell detection.",
+        },
+        commandPrefix: {
+          type: "string",
+          description: "Optional command prefix prepended to every bash tool invocation.",
+        },
+        exposeSessionEnvironment: {
+          type: "boolean",
+          default: true,
+          description: "Expose PI_* session/model environment variables inside bash/powershell.",
+        },
+      },
+    },
+    outputLimits: {
+      type: "object",
+      additionalProperties: false,
+      description:
+        "Output truncation thresholds. Pi's built-in tools internally cap at 2000 lines / 50KB; smaller values add an extra MCP-level truncation pass.",
+      properties: {
+        maxLines: {
+          type: "integer",
+          minimum: 1,
+          default: DEFAULT_MAX_LINES,
+          description: "Maximum text lines returned to the MCP client.",
+        },
+        maxBytes: {
+          type: "integer",
+          minimum: 1,
+          default: DEFAULT_MAX_BYTES,
+          description: "Maximum text bytes returned to the MCP client.",
+        },
+      },
+    },
+    plugins: {
+      type: "object",
+      additionalProperties: false,
+      description: "Community plugin runtime options.",
+      properties: {
+        allowToolCallHooks: {
+          type: "boolean",
+          default: true,
+          description: "Run community extensions' tool_call / tool_result hooks around tool execution.",
+        },
+        allowToolOverrides: {
+          type: "boolean",
+          default: true,
+          description: "Allow community extensions to override built-in tools by registering the same name.",
+        },
+        includeInactiveExtensionTools: {
+          type: "boolean",
+          default: true,
+          description: "Expose extension tools registered with defaultActive: false (excluding hidden tools).",
+        },
+        additionalExtensionPaths: {
+          type: "array",
+          items: { type: "string" },
+          default: [],
+          description: "Optional extra local extension paths loaded in addition to pluginsDir.",
+        },
+      },
+    },
+    http: {
+      type: "object",
+      additionalProperties: false,
+      description: "Streamable HTTP transport settings (used when running with --http).",
+      properties: {
+        host: {
+          type: "string",
+          default: "127.0.0.1",
+          description: "Hostname to bind when running with --http. Overridden by --host.",
+        },
+        port: {
+          type: "integer",
+          minimum: 1,
+          maximum: 65535,
+          default: 3000,
+          description: "Port to listen on when running with --http. Overridden by --port.",
+        },
+        path: {
+          type: "string",
+          default: "/mcp",
+          description: "Streamable HTTP endpoint path. Overridden by --path.",
+        },
+        stateless: {
+          type: "boolean",
+          default: false,
+          description: "Handle each POST request statelessly without mcp-session-id tracking. Overridden by --stateless.",
+        },
+        allowedHosts: {
+          type: "array",
+          items: { type: "string" },
+          description: "Optional allowed Host headers for DNS rebinding protection when binding non-localhost interfaces.",
+        },
+      },
+    },
+  },
+} as const;
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+
+function checkUnknownKeys(
+  obj: Record<string, unknown>,
+  allowed: ReadonlySet<string>,
+  prefix: string,
+  errors: string[],
+): void {
+  for (const key of Object.keys(obj)) {
+    if (!allowed.has(key)) {
+      errors.push(`Unknown config key: ${prefix ? `${prefix}.` : ""}${key}`);
+    }
+  }
+}
+
+function checkString(
+  obj: Record<string, unknown>,
+  key: string,
+  prefix: string,
+  errors: string[],
+  allowEmpty = false,
+): void {
+  if (!(key in obj)) return;
+  const val = obj[key];
+  const full = prefix ? `${prefix}.${key}` : key;
+  if (typeof val !== "string") {
+    errors.push(`Invalid type for ${full}: expected string, got ${typeof val}`);
+  } else if (!allowEmpty && val.trim().length === 0) {
+    errors.push(`Invalid value for ${full}: must be a non-empty string`);
+  }
+}
+
+function checkBoolean(obj: Record<string, unknown>, key: string, prefix: string, errors: string[]): void {
+  if (!(key in obj)) return;
+  const val = obj[key];
+  const full = prefix ? `${prefix}.${key}` : key;
+  if (typeof val !== "boolean") {
+    errors.push(`Invalid type for ${full}: expected boolean, got ${typeof val}`);
+  }
+}
+
+function checkIntegerRange(
+  obj: Record<string, unknown>,
+  key: string,
+  prefix: string,
+  min: number,
+  max: number | undefined,
+  errors: string[],
+): void {
+  if (!(key in obj)) return;
+  const val = obj[key];
+  const full = prefix ? `${prefix}.${key}` : key;
+  if (typeof val !== "number" || !Number.isInteger(val)) {
+    errors.push(`Invalid type for ${full}: expected integer, got ${typeof val === "number" ? val : typeof val}`);
+    return;
+  }
+  if (val < min) {
+    errors.push(`Invalid value for ${full}: must be >= ${min}, got ${val}`);
+  } else if (max !== undefined && val > max) {
+    errors.push(`Invalid value for ${full}: must be <= ${max}, got ${val}`);
+  }
+}
+
+function checkStringArray(obj: Record<string, unknown>, key: string, prefix: string, errors: string[]): void {
+  if (!(key in obj)) return;
+  const val = obj[key];
+  const full = prefix ? `${prefix}.${key}` : key;
+  if (!Array.isArray(val)) {
+    errors.push(`Invalid type for ${full}: expected array of strings`);
+    return;
+  }
+  for (let i = 0; i < val.length; i++) {
+    if (typeof val[i] !== "string" || val[i].trim().length === 0) {
+      errors.push(`Invalid item at ${full}[${i}]: expected non-empty string`);
+    }
+  }
+}
+
+export function validateConfigObject(parsed: unknown): ConfigValidationResult {
+  const errors: string[] = [];
+  const warnings: string[] = [];
+
+  if (!isPlainObject(parsed)) {
+    return { valid: false, errors: ["Config root must be a JSON object"], warnings };
+  }
+
+  checkUnknownKeys(
+    parsed,
+    new Set(["$schema", "cwd", "pluginsDir", "modelContext", "bash", "outputLimits", "plugins", "http"]),
+    "",
+    errors,
+  );
+  checkString(parsed, "$schema", "", errors);
+  checkString(parsed, "cwd", "", errors);
+  checkString(parsed, "pluginsDir", "", errors);
+
+  if ("modelContext" in parsed) {
+    if (!isPlainObject(parsed.modelContext)) {
+      errors.push("Invalid type for modelContext: expected object");
+    } else {
+      const mc = parsed.modelContext;
+      checkUnknownKeys(
+        mc,
+        new Set([
+          "provider",
+          "modelId",
+          "modelName",
+          "contextWindow",
+          "maxTokens",
+          "thinkingLevel",
+          "supportsImages",
+          "simulatedUsedTokens",
+          "imageResize",
+        ]),
+        "modelContext",
+        errors,
+      );
+      checkString(mc, "provider", "modelContext", errors);
+      checkString(mc, "modelId", "modelContext", errors);
+      checkString(mc, "modelName", "modelContext", errors);
+      checkIntegerRange(mc, "contextWindow", "modelContext", 1, undefined, errors);
+      checkIntegerRange(mc, "maxTokens", "modelContext", 1, undefined, errors);
+      checkBoolean(mc, "supportsImages", "modelContext", errors);
+      checkIntegerRange(mc, "simulatedUsedTokens", "modelContext", 0, undefined, errors);
+      if ("thinkingLevel" in mc) {
+        if (typeof mc.thinkingLevel !== "string" || !VALID_THINKING_LEVELS.has(mc.thinkingLevel as ThinkingLevel)) {
+          errors.push(
+            `Invalid value for modelContext.thinkingLevel: expected one of ${THINKING_LEVEL_VALUES.join(", ")}`,
+          );
+        }
+      }
+      if ("imageResize" in mc) {
+        if (!isPlainObject(mc.imageResize)) {
+          errors.push("Invalid type for modelContext.imageResize: expected object");
+        } else {
+          const ir = mc.imageResize;
+          checkUnknownKeys(
+            ir,
+            new Set(["autoResize", "maxWidth", "maxHeight", "maxBytes", "jpegQuality"]),
+            "modelContext.imageResize",
+            errors,
+          );
+          checkBoolean(ir, "autoResize", "modelContext.imageResize", errors);
+          checkIntegerRange(ir, "maxWidth", "modelContext.imageResize", 1, undefined, errors);
+          checkIntegerRange(ir, "maxHeight", "modelContext.imageResize", 1, undefined, errors);
+          checkIntegerRange(ir, "maxBytes", "modelContext.imageResize", 1, undefined, errors);
+          checkIntegerRange(ir, "jpegQuality", "modelContext.imageResize", 1, 100, errors);
+        }
+      }
+    }
+  }
+
+  if ("bash" in parsed) {
+    if (!isPlainObject(parsed.bash)) {
+      errors.push("Invalid type for bash: expected object");
+    } else {
+      const bash = parsed.bash;
+      checkUnknownKeys(bash, new Set(["shellPath", "commandPrefix", "exposeSessionEnvironment"]), "bash", errors);
+      checkString(bash, "shellPath", "bash", errors);
+      checkString(bash, "commandPrefix", "bash", errors, true);
+      checkBoolean(bash, "exposeSessionEnvironment", "bash", errors);
+    }
+  }
+
+  if ("outputLimits" in parsed) {
+    if (!isPlainObject(parsed.outputLimits)) {
+      errors.push("Invalid type for outputLimits: expected object");
+    } else {
+      const limits = parsed.outputLimits;
+      checkUnknownKeys(limits, new Set(["maxLines", "maxBytes"]), "outputLimits", errors);
+      checkIntegerRange(limits, "maxLines", "outputLimits", 1, undefined, errors);
+      checkIntegerRange(limits, "maxBytes", "outputLimits", 1, undefined, errors);
+    }
+  }
+
+  if ("plugins" in parsed) {
+    if (!isPlainObject(parsed.plugins)) {
+      errors.push("Invalid type for plugins: expected object");
+    } else {
+      const plugins = parsed.plugins;
+      checkUnknownKeys(
+        plugins,
+        new Set([
+          "allowToolCallHooks",
+          "allowToolOverrides",
+          "includeInactiveExtensionTools",
+          "additionalExtensionPaths",
+        ]),
+        "plugins",
+        errors,
+      );
+      checkBoolean(plugins, "allowToolCallHooks", "plugins", errors);
+      checkBoolean(plugins, "allowToolOverrides", "plugins", errors);
+      checkBoolean(plugins, "includeInactiveExtensionTools", "plugins", errors);
+      checkStringArray(plugins, "additionalExtensionPaths", "plugins", errors);
+    }
+  }
+
+  if ("http" in parsed) {
+    if (!isPlainObject(parsed.http)) {
+      errors.push("Invalid type for http: expected object");
+    } else {
+      const http = parsed.http;
+      checkUnknownKeys(http, new Set(["host", "port", "path", "stateless", "allowedHosts"]), "http", errors);
+      checkString(http, "host", "http", errors);
+      checkIntegerRange(http, "port", "http", 1, 65535, errors);
+      checkString(http, "path", "http", errors);
+      checkBoolean(http, "stateless", "http", errors);
+      checkStringArray(http, "allowedHosts", "http", errors);
+      if (
+        typeof http.host === "string" &&
+        http.host !== "127.0.0.1" &&
+        http.host !== "localhost" &&
+        http.host !== "::1" &&
+        (!Array.isArray(http.allowedHosts) || http.allowedHosts.length === 0)
+      ) {
+        warnings.push(
+          `http.host is "${http.host}" without http.allowedHosts; consider setting allowedHosts for non-localhost deployments.`,
+        );
+      }
+    }
+  }
+
+  return { valid: errors.length === 0, errors, warnings };
+}
+
+export function validateConfigFile(targetPath: string): ConfigValidationResult {
+  const resolved = resolveMaybeRelative(targetPath, process.cwd());
+  if (!existsSync(resolved)) {
+    return { valid: false, configPath: resolved, errors: [`Config file not found: ${resolved}`], warnings: [] };
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(readFileSync(resolved, "utf-8"));
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    return { valid: false, configPath: resolved, errors: [`Invalid JSON in ${resolved}: ${message}`], warnings: [] };
+  }
+  return { ...validateConfigObject(parsed), configPath: resolved };
+}
+
+export function writeDefaultConfigFile(targetPath: string, options: WriteDefaultConfigOptions = {}): void {
+  if (existsSync(targetPath) && !options.force) {
+    throw new Error(`Config file already exists: ${targetPath} (pass --force to overwrite)`);
+  }
   const defaults = createDefaultConfig();
   const serializable: PartialPiMcpConfig = {
     pluginsDir: "~/.pi-tools-mcp/plugins",

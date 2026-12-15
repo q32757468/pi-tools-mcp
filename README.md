@@ -102,14 +102,59 @@ node dist/cli.js remove npm:@example/pi-tools
 
 ## Configuration (`pi-mcp.config.json`)
 
-See [`pi-mcp.config.json`](./pi-mcp.config.json) for a full example (generate one via `npx -y pi-tools-mcp init-config`). Lookup order: `--config` / `PI_MCP_CONFIG` → `./pi-mcp.config.json` → `~/.pi-tools-mcp/pi-mcp.config.json` → package defaults. Key sections:
+See [`pi-mcp.config.json`](./pi-mcp.config.json) for a full example, or inspect/manage config via CLI:
 
-- `cwd`: Default workspace directory (overridden by `--cwd` or `PI_MCP_CWD`; defaults to process working directory when omitted).
-- `pluginsDir`: Designated directory for installed community plugins (default `~/.pi-tools-mcp/plugins`; overridden by `--plugins-dir` or `PI_MCP_PLUGINS_DIR`).
-- `modelContext`: Synthetic model/context metadata passed to `read` image processing, `bash` `PI_*` env vars, and extension `ctx.model` / `ctx.getContextUsage()`.
-- `bash`: `shellPath`, `commandPrefix`, `exposeSessionEnvironment`.
-- `outputLimits`: `maxLines` (default `2000`) and `maxBytes` (default `51200`). Note: Pi's built-in tools also internally cap at `2000` lines / `50KB`; setting smaller values applies an additional MCP-level truncation pass and applies to community tools as well.
-- `plugins`: `allowToolCallHooks`, `allowToolOverrides`, `includeInactiveExtensionTools`, `additionalExtensionPaths`.
-- `http`: `host`, `port`, `path`, `stateless`, `allowedHosts`.
+```bash
+# Generate default config (refuses to overwrite unless --force is passed)
+npx -y pi-tools-mcp init-config
+npx -y pi-tools-mcp init-config ~/.pi-tools-mcp/pi-mcp.config.json --force
+
+# Inspect resolved config path & effective merged config (after env/CLI overrides)
+npx -y pi-tools-mcp config path
+npx -y pi-tools-mcp config show
+
+# Print full JSON Schema (all fields, types, enums, defaults)
+npx -y pi-tools-mcp config schema
+
+# Validate a config file (catches unknown keys, bad types, out-of-range values)
+npx -y pi-tools-mcp config validate ./pi-mcp.config.json
+```
+
+Lookup order: `--config` / `PI_MCP_CONFIG` → `./pi-mcp.config.json` → `~/.pi-tools-mcp/pi-mcp.config.json` → package defaults.
+
+### Configuration Fields
+
+| Field | Type | Default | Notes |
+| --- | --- | --- | --- |
+| `$schema` | `string` | — | Optional JSON Schema reference for editors |
+| `cwd` | `string` | `process.cwd()` | Overridden by `--cwd` / `PI_MCP_CWD` |
+| `pluginsDir` | `string` | `~/.pi-tools-mcp/plugins` | Overridden by `--plugins-dir` / `PI_MCP_PLUGINS_DIR` |
+| `modelContext.provider` | `string` | `"configured"` | Exposed via `ctx.model.provider` / `PI_PROVIDER` |
+| `modelContext.modelId` | `string` | `"configured-default"` | Exposed via `ctx.model.id` / `PI_MODEL` |
+| `modelContext.modelName` | `string` | `"Configured Model"` | Exposed via `ctx.model.name` |
+| `modelContext.contextWindow` | `integer >= 1` | `200000` | Exposed via `ctx.model.contextWindow` |
+| `modelContext.maxTokens` | `integer >= 1` | `16384` | Exposed via `ctx.model.maxTokens` |
+| `modelContext.thinkingLevel` | `enum` | `"medium"` | `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max` |
+| `modelContext.supportsImages` | `boolean` | `true` | Enables image input handling |
+| `modelContext.simulatedUsedTokens` | `integer >= 0` | `0` | Reported by `ctx.getContextUsage()` |
+| `modelContext.imageResize.autoResize` | `boolean` | `true` | Auto-resize oversized images |
+| `modelContext.imageResize.maxWidth` | `integer >= 1` | `2000` | Max width in pixels |
+| `modelContext.imageResize.maxHeight` | `integer >= 1` | `2000` | Max height in pixels |
+| `modelContext.imageResize.maxBytes` | `integer >= 1` | `4718592` | Max base64 payload bytes (4.5 MiB) |
+| `modelContext.imageResize.jpegQuality` | `integer (1-100)` | `80` | JPEG compression quality |
+| `bash.shellPath` | `string` | auto-detect | Optional explicit shell path |
+| `bash.commandPrefix` | `string` | — | Optional prefix prepended to bash commands |
+| `bash.exposeSessionEnvironment` | `boolean` | `true` | Expose `PI_*` env vars inside bash/powershell |
+| `outputLimits.maxLines` | `integer >= 1` | `2000` | Built-in Pi tools also internally cap at `2000` lines |
+| `outputLimits.maxBytes` | `integer >= 1` | `51200` | Built-in Pi tools also internally cap at `50KB` |
+| `plugins.allowToolCallHooks` | `boolean` | `true` | Run `tool_call` / `tool_result` hooks |
+| `plugins.allowToolOverrides` | `boolean` | `true` | Allow plugins to override built-in tools |
+| `plugins.includeInactiveExtensionTools` | `boolean` | `true` | Expose `defaultActive: false` tools |
+| `plugins.additionalExtensionPaths` | `string[]` | `[]` | Extra extension paths beyond `pluginsDir` |
+| `http.host` | `string` | `"127.0.0.1"` | Overridden by `--host` |
+| `http.port` | `integer (1-65535)` | `3000` | Overridden by `--port` |
+| `http.path` | `string` | `"/mcp"` | Overridden by `--path` |
+| `http.stateless` | `boolean` | `false` | Overridden by `--stateless` |
+| `http.allowedHosts` | `string[]` | — | Recommended when binding non-localhost interfaces |
 
 > **Note on `grep` & `find`**: Pi's built-in `grep` and `find` require `ripgrep` (`rg`) and `fd`. If not on `PATH`, Pi attempts to download them on first use into `~/.pi/agent/bin` (unless `PI_OFFLINE=1`).

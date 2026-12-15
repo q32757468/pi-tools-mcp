@@ -1,0 +1,224 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/pi-tools-mcp/pi-mcp.config.schema.json",
+  "title": "pi-tools-mcp Configuration",
+  "description": "Configuration file for pi-tools-mcp (pi-mcp.config.json). Lookup order: --config / PI_MCP_CONFIG -> ./pi-mcp.config.json -> ~/.pi-tools-mcp/pi-mcp.config.json -> built-in defaults.",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "$schema": {
+      "type": "string",
+      "description": "Optional JSON Schema reference for editor validation and autocomplete."
+    },
+    "cwd": {
+      "type": "string",
+      "description": "Default workspace directory for built-in tools and extension ctx.cwd. Overridden by --cwd or PI_MCP_CWD. Defaults to process.cwd()."
+    },
+    "pluginsDir": {
+      "type": "string",
+      "default": "~/.pi-tools-mcp/plugins",
+      "description": "Dedicated directory where community plugins (npm, git, extensions) are stored and loaded from. Overridden by --plugins-dir or PI_MCP_PLUGINS_DIR."
+    },
+    "modelContext": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Synthetic model/context metadata passed to read image processing, bash PI_* env vars, and extension ctx.model / ctx.getContextUsage().",
+      "properties": {
+        "provider": {
+          "type": "string",
+          "default": "configured",
+          "description": "Provider ID exposed to tools via ctx.model.provider / PI_PROVIDER."
+        },
+        "modelId": {
+          "type": "string",
+          "default": "configured-default",
+          "description": "Model ID exposed to tools via ctx.model.id / PI_MODEL."
+        },
+        "modelName": {
+          "type": "string",
+          "default": "Configured Model",
+          "description": "Human-readable model name exposed via ctx.model.name."
+        },
+        "contextWindow": {
+          "type": "integer",
+          "minimum": 1,
+          "default": 200000,
+          "description": "Context window size in tokens exposed via ctx.model.contextWindow & ctx.getContextUsage()."
+        },
+        "maxTokens": {
+          "type": "integer",
+          "minimum": 1,
+          "default": 16384,
+          "description": "Max output tokens exposed via ctx.model.maxTokens."
+        },
+        "thinkingLevel": {
+          "type": "string",
+          "enum": [
+            "off",
+            "minimal",
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ],
+          "default": "medium",
+          "description": "Thinking level exposed via ctx.thinkingLevel & PI_REASONING_LEVEL."
+        },
+        "supportsImages": {
+          "type": "boolean",
+          "default": true,
+          "description": "Whether the downstream model accepts image inputs."
+        },
+        "simulatedUsedTokens": {
+          "type": "integer",
+          "minimum": 0,
+          "default": 0,
+          "description": "Simulated used tokens reported by ctx.getContextUsage()."
+        },
+        "imageResize": {
+          "type": "object",
+          "additionalProperties": false,
+          "description": "Image resize profile used when resizing oversized images.",
+          "properties": {
+            "autoResize": {
+              "type": "boolean",
+              "default": true,
+              "description": "Whether read tool and tool results automatically resize oversized images."
+            },
+            "maxWidth": {
+              "type": "integer",
+              "minimum": 1,
+              "default": 2000,
+              "description": "Maximum image width in pixels."
+            },
+            "maxHeight": {
+              "type": "integer",
+              "minimum": 1,
+              "default": 2000,
+              "description": "Maximum image height in pixels."
+            },
+            "maxBytes": {
+              "type": "integer",
+              "minimum": 1,
+              "default": 4718592,
+              "description": "Maximum base64 payload size in bytes (default: 4.5 MiB)."
+            },
+            "jpegQuality": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 100,
+              "default": 80,
+              "description": "JPEG compression quality (1-100)."
+            }
+          }
+        }
+      }
+    },
+    "bash": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Shell tool settings for bash/powershell.",
+      "properties": {
+        "shellPath": {
+          "type": "string",
+          "description": "Explicit shell executable path (e.g. /bin/bash). Omit to use Pi's default shell detection."
+        },
+        "commandPrefix": {
+          "type": "string",
+          "description": "Optional command prefix prepended to every bash tool invocation."
+        },
+        "exposeSessionEnvironment": {
+          "type": "boolean",
+          "default": true,
+          "description": "Expose PI_* session/model environment variables inside bash/powershell."
+        }
+      }
+    },
+    "outputLimits": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Output truncation thresholds. Pi's built-in tools internally cap at 2000 lines / 50KB; smaller values add an extra MCP-level truncation pass.",
+      "properties": {
+        "maxLines": {
+          "type": "integer",
+          "minimum": 1,
+          "default": 2000,
+          "description": "Maximum text lines returned to the MCP client."
+        },
+        "maxBytes": {
+          "type": "integer",
+          "minimum": 1,
+          "default": 51200,
+          "description": "Maximum text bytes returned to the MCP client."
+        }
+      }
+    },
+    "plugins": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Community plugin runtime options.",
+      "properties": {
+        "allowToolCallHooks": {
+          "type": "boolean",
+          "default": true,
+          "description": "Run community extensions' tool_call / tool_result hooks around tool execution."
+        },
+        "allowToolOverrides": {
+          "type": "boolean",
+          "default": true,
+          "description": "Allow community extensions to override built-in tools by registering the same name."
+        },
+        "includeInactiveExtensionTools": {
+          "type": "boolean",
+          "default": true,
+          "description": "Expose extension tools registered with defaultActive: false (excluding hidden tools)."
+        },
+        "additionalExtensionPaths": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [],
+          "description": "Optional extra local extension paths loaded in addition to pluginsDir."
+        }
+      }
+    },
+    "http": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Streamable HTTP transport settings (used when running with --http).",
+      "properties": {
+        "host": {
+          "type": "string",
+          "default": "127.0.0.1",
+          "description": "Hostname to bind when running with --http. Overridden by --host."
+        },
+        "port": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 65535,
+          "default": 3000,
+          "description": "Port to listen on when running with --http. Overridden by --port."
+        },
+        "path": {
+          "type": "string",
+          "default": "/mcp",
+          "description": "Streamable HTTP endpoint path. Overridden by --path."
+        },
+        "stateless": {
+          "type": "boolean",
+          "default": false,
+          "description": "Handle each POST request statelessly without mcp-session-id tracking. Overridden by --stateless."
+        },
+        "allowedHosts": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Optional allowed Host headers for DNS rebinding protection when binding non-localhost interfaces."
+        }
+      }
+    }
+  }
+}

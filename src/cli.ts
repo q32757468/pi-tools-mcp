@@ -1,6 +1,14 @@
 #!/usr/bin/env node
 import path from "node:path";
-import { loadConfig, PACKAGE_VERSION, resolveMaybeRelative, writeDefaultConfigFile } from "./config.js";
+import {
+  CONFIG_JSON_SCHEMA,
+  loadConfig,
+  PACKAGE_VERSION,
+  resolveConfigFilePath,
+  resolveMaybeRelative,
+  validateConfigFile,
+  writeDefaultConfigFile,
+} from "./config.js";
 import { runStdioServer, startHttpServer } from "./mcp-server.js";
 import { PluginManager } from "./plugin-manager.js";
 import { PiToolRuntime } from "./runtime.js";
@@ -19,11 +27,12 @@ interface ParsedArgs {
   stateless?: boolean;
   link: boolean;
   skipDeps: boolean;
+  force: boolean;
   help: boolean;
   version: boolean;
 }
 
-const KNOWN_COMMANDS = new Set(["serve", "install", "remove", "update", "list", "init-config"]);
+const KNOWN_COMMANDS = new Set(["serve", "install", "remove", "update", "list", "init-config", "config"]);
 
 function printHelp(): void {
   const helpText = `pi-tools-mcp — MCP server exposing Pi Agent's built-in tools & community tool plugins
@@ -35,6 +44,10 @@ Usage:
   pi-tools-mcp update [source]            Update installed npm/git plugins
   pi-tools-mcp list                       List installed plugins and exposed MCP tools
   pi-tools-mcp init-config [path]         Write default pi-mcp.config.json (default: ./pi-mcp.config.json)
+  pi-tools-mcp config show                Print resolved config path and effective merged JSON config
+  pi-tools-mcp config path                Print the resolved config file path (or none)
+  pi-tools-mcp config schema              Print full JSON Schema for pi-mcp.config.json
+  pi-tools-mcp config validate [path]     Validate a config file (unknown keys, types, ranges)
 
 Server Options:
   -c, --config <path>       Path to config JSON (or set PI_MCP_CONFIG)
@@ -48,6 +61,12 @@ Server Options:
       --stateless           Enable stateless Streamable HTTP mode
   -h, --help                Show help
   -v, --version             Show version
+
+Init Config Options:
+      --force               Overwrite existing config file
+
+Config Lookup Order:
+  --config / PI_MCP_CONFIG -> ./pi-mcp.config.json -> ~/.pi-tools-mcp/pi-mcp.config.json -> defaults
 
 Install Options:
       --link                Link external local path in settings.json instead of copying
@@ -70,6 +89,7 @@ function parseCliArgs(argv: string[]): ParsedArgs {
     stdio: false,
     link: false,
     skipDeps: false,
+    force: false,
     help: false,
     version: false,
   };
@@ -145,6 +165,8 @@ function parseCliArgs(argv: string[]): ParsedArgs {
       result.link = true;
     } else if (arg === "--skip-deps") {
       result.skipDeps = true;
+    } else if (arg === "--force") {
+      result.force = true;
     } else if (arg.startsWith("-")) {
       throw new Error(`Unknown option: ${arg}`);
     } else if (!commandAssigned && KNOWN_COMMANDS.has(arg)) {
@@ -175,9 +197,57 @@ async function main(): Promise<void> {
     const targetPath = args.positionals[0]
       ? resolveMaybeRelative(args.positionals[0], process.cwd())
       : path.resolve(process.cwd(), "pi-mcp.config.json");
-    writeDefaultConfigFile(targetPath);
+    writeDefaultConfigFile(targetPath, { force: args.force });
     process.stdout.write(`Wrote config file: ${targetPath}\n`);
     return;
+  }
+
+  if (args.command === "config") {
+    const subcommand = args.positionals[0] ?? "show";
+    if (subcommand === "schema") {
+      process.stdout.write(`${JSON.stringify(CONFIG_JSON_SCHEMA, null, 2)}\n`);
+      return;
+    }
+    if (subcommand === "path") {
+      const resolved = resolveConfigFilePath(args.configPath);
+      process.stdout.write(`${resolved ?? "(none — using built-in defaults)"}\n`);
+      return;
+    }
+    if (subcommand === "show") {
+      const loaded = loadConfig({
+        configPath: args.configPath,
+        cwd: args.cwd,
+        pluginsDir: args.pluginsDir,
+        httpHost: args.httpHost,
+        httpPort: args.httpPort,
+        httpPath: args.httpPath,
+        stateless: args.stateless,
+      });
+      process.stdout.write(
+        `${JSON.stringify({ configPath: loaded.configPath ?? null, config: loaded.config }, null, 2)}\n`,
+      );
+      return;
+    }
+    if (subcommand === "validate") {
+      const target = args.positionals[1] ?? resolveConfigFilePath(args.configPath);
+      if (!target) {
+        process.stdout.write("No config file found (using built-in defaults).\n");
+        return;
+      }
+      const result = validateConfigFile(target);
+      for (const warning of result.warnings) {
+        process.stderr.write(`Warning: ${warning}\n`);
+      }
+      if (!result.valid) {
+        for (const err of result.errors) {
+          process.stderr.write(`Error: ${err}\n`);
+        }
+        process.exit(1);
+      }
+      process.stdout.write(`Config is valid: ${result.configPath}\n`);
+      return;
+    }
+    throw new Error(`Unknown config subcommand: ${subcommand} (expected show, path, schema, or validate)`);
   }
 
   const { config } = loadConfig({
