@@ -1,0 +1,162 @@
+name: Publish to npm
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Run tests, build, and npm publish --dry-run without publishing"
+        type: boolean
+        required: false
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Verify (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+
+      - name: Verify tag matches package.json version
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        run: |
+          PKG_VERSION="$(node -p "require('./package.json').version")"
+          TAG_VERSION="${GITHUB_REF_NAME#v}"
+          if [ "$PKG_VERSION" != "$TAG_VERSION" ]; then
+            echo "::error::Tag version ($GITHUB_REF_NAME) does not match package.json version ($PKG_VERSION)"
+            exit 1
+          fi
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Run build and tests
+        run: npm test
+
+      - name: Build publish artifacts
+        run: npm run build:publish
+
+      - name: Verify tarball contents
+        run: npm pack --dry-run
+
+  publish:
+    name: Publish package to npm
+    needs: test
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+
+      - name: Ensure npm supports Trusted Publishing (>= 11.5.1)
+        run: |
+          echo "Node version: $(node -v)"
+          echo "npm version: $(npm -v)"
+          if ! node -e '
+            const [maj, min, pat] = require("child_process")
+              .execSync("npm --version", { encoding: "utf8" })
+              .trim()
+              .split("-")[0]
+              .split(".")
+              .map(Number);
+            if (maj < 11 || (maj === 11 && min < 5) || (maj === 11 && min === 5 && pat < 1)) {
+              process.exit(1);
+            }
+          '; then
+            npm install -g npm@latest --registry=https://registry.npmjs.org
+            echo "Upgraded npm version: $(npm -v)"
+          fi
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Check package version on npm
+        id: check_npm
+        run: |
+          PKG_VERSION="$(node -p "require('./package.json').version")"
+          STATUS="$(curl -s -o /dev/null -w "%{http_code}" "https://registry.npmjs.org/pi-tools-mcp/${PKG_VERSION}")"
+          echo "version=$PKG_VERSION" >> "$GITHUB_OUTPUT"
+          echo "status=$STATUS" >> "$GITHUB_OUTPUT"
+          if [ "${{ inputs.dry_run }}" != "true" ] && [ "$STATUS" = "200" ]; then
+            echo "::error::pi-tools-mcp@${PKG_VERSION} is already published on https://registry.npmjs.org. Bump package.json version before publishing."
+            exit 1
+          fi
+
+      - name: Publish to npm
+        env:
+          NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          if [ "${{ inputs.dry_run }}" = "true" ]; then
+            if [ "${{ steps.check_npm.outputs.status }}" = "200" ]; then
+              echo "pi-tools-mcp@${{ steps.check_npm.outputs.version }} is already published on npm; verifying test, build:publish, and npm pack --dry-run."
+              npm test
+              npm run build:publish
+              npm pack --dry-run
+            else
+              npm publish --dry-run --access public --registry=https://registry.npmjs.org
+            fi
+            exit 0
+          fi
+
+          if [ -n "$NPM_TOKEN" ]; then
+            echo "Using NPM_TOKEN secret for npm authentication."
+            TMP_NPMRC="$(mktemp)"
+            trap 'rm -f "$TMP_NPMRC"' EXIT
+            chmod 600 "$TMP_NPMRC"
+            printf '//registry.npmjs.org/:_authToken=%s\nregistry=https://registry.npmjs.org/\n' "$NPM_TOKEN" > "$TMP_NPMRC"
+            npm --userconfig "$TMP_NPMRC" publish --provenance --access public --registry=https://registry.npmjs.org
+          else
+            echo "No NPM_TOKEN secret found; using npm Trusted Publishing (OIDC)."
+            npm publish --provenance --access public --registry=https://registry.npmjs.org
+          fi
+
+  github-release:
+    name: Create GitHub Release
+    needs: publish
+    if: startsWith(github.ref, 'refs/tags/v') && inputs.dry_run != true
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Create GitHub Release if missing
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            echo "GitHub Release $GITHUB_REF_NAME already exists."
+          else
+            gh release create "$GITHUB_REF_NAME" --generate-notes --verify-tag
+          fi

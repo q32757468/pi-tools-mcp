@@ -3,6 +3,14 @@
   "version": "0.2.0",
   "description": "MCP server exposing Pi Agent's built-in tools and community tool plugin ecosystem",
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/q32757468/pi-tools-mcp.git"
+  },
+  "homepage": "https://github.com/q32757468/pi-tools-mcp#readme",
+  "bugs": {
+    "url": "https://github.com/q32757468/pi-tools-mcp/issues"
+  },
   "type": "module",
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
