@@ -1,6 +1,6 @@
 # pi-tools-mcp
 
-An MCP (Model Context Protocol) server that wraps **Pi Agent** (`@earendil-works/pi-coding-agent`) built-in tools and community tool plugin ecosystem without re-implementing tool internals.
+An MCP (Model Context Protocol) server providing Pi Agent's 8 built-in coding tools and compatible tool-plugin ecosystem in a lightweight, self-contained runtime (no heavy LLM SDK or TUI runtime dependencies).
 
 ## Features
 
@@ -10,8 +10,8 @@ An MCP (Model Context Protocol) server that wraps **Pi Agent** (`@earendil-works
   - Configurable `contextWindow`, `maxTokens`, `thinkingLevel`, `supportsImages`, `simulatedUsedTokens`, `imageResize` (`autoResize`, `maxWidth`, `maxHeight`, `maxBytes`, `jpegQuality`), `bash` (`shellPath`, `commandPrefix`, `exposeSessionEnvironment`), and `outputLimits` (`maxLines`, `maxBytes`).
 - **Pi Community Tool Plugin Ecosystem**:
   - Isolated in a designated plugins directory (`pluginsDir`, default `~/.pi-tools-mcp/plugins`, so plugins persist across `npx` runs; this repo's local [`pi-mcp.config.json`](./pi-mcp.config.json) sets `./plugins` for local development).
-  - Supports both modern `@earendil-works/pi-*` (`typebox`) and legacy `@mariozechner/pi-*` (`@sinclair/typebox`) community extensions via Pi's `jiti` loader & module aliases.
-  - Preserves tool-relevant extension lifecycle (`session_start`, `session_shutdown`, `tool_call`, `tool_result`, `pi.exec`, `ctx.executeTool`, and built-in tool overrides) while ignoring non-tool features (TUI renderers, commands, shortcuts, skills, prompts, providers).
+  - Supports both modern `@earendil-works/pi-*` (`typebox`) and legacy `@mariozechner/pi-*` (`@sinclair/typebox`) community tool extensions via a lightweight `jiti` loader & compatibility aliases.
+  - Preserves tool-relevant extension lifecycle (`session_start`, `session_shutdown`, `tool_call`, `tool_result`, `pi.exec`, `pi.events`, `ctx.executeTool`, and built-in tool overrides) while safely ignoring non-tool features (TUI renderers, commands, shortcuts, skills, prompts, providers).
   - Includes CLI subcommands (`install`, `remove`, `update`, `list`) to manage plugins inside `pluginsDir`.
 - **Dual Transports**:
   - `stdio` (default)
@@ -145,8 +145,8 @@ Lookup order: `--config` / `PI_MCP_CONFIG` → `./pi-mcp.config.json` → `~/.pi
 | `bash.shellPath` | `string` | auto-detect | Optional explicit shell path |
 | `bash.commandPrefix` | `string` | — | Optional prefix prepended to bash commands |
 | `bash.exposeSessionEnvironment` | `boolean` | `true` | Expose `PI_*` env vars inside bash/powershell |
-| `outputLimits.maxLines` | `integer >= 1` | `2000` | Built-in Pi tools also internally cap at `2000` lines |
-| `outputLimits.maxBytes` | `integer >= 1` | `51200` | Built-in Pi tools also internally cap at `50KB` |
+| `outputLimits.maxLines` | `integer >= 1` | `2000` | Built-in tools also internally cap at `2000` lines |
+| `outputLimits.maxBytes` | `integer >= 1` | `51200` | Built-in tools also internally cap at `50KB` |
 | `plugins.allowToolCallHooks` | `boolean` | `true` | Run `tool_call` / `tool_result` hooks |
 | `plugins.allowToolOverrides` | `boolean` | `true` | Allow plugins to override built-in tools |
 | `plugins.includeInactiveExtensionTools` | `boolean` | `true` | Expose `defaultActive: false` tools |
@@ -157,4 +157,4 @@ Lookup order: `--config` / `PI_MCP_CONFIG` → `./pi-mcp.config.json` → `~/.pi
 | `http.stateless` | `boolean` | `false` | Overridden by `--stateless` |
 | `http.allowedHosts` | `string[]` | — | Recommended when binding non-localhost interfaces |
 
-> **Note on `grep` & `find`**: Pi's built-in `grep` and `find` require `ripgrep` (`rg`) and `fd`. If not on `PATH`, Pi attempts to download them on first use into `~/.pi/agent/bin` (unless `PI_OFFLINE=1`).
+> **Note on `grep` & `find`**: When `rg` (ripgrep) or `fd` / `fdfind` is available on `PATH`, `grep` and `find` use it for maximum speed; otherwise they automatically fall back to pure Node traversal honoring `.gitignore` rules.

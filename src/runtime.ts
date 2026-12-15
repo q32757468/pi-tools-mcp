@@ -1,14 +1,16 @@
 import { randomUUID } from "node:crypto";
 import { mkdirSync } from "node:fs";
+import type { CallToolResult, Tool as McpTool } from "@modelcontextprotocol/sdk/types.js";
+import { ErrorCode, McpError } from "@modelcontextprotocol/sdk/types.js";
+import { runToolCall } from "./compat/pi-agent-core.js";
+import type { PiMcpConfig } from "./config.js";
 import {
-  type AgentContext,
-  type AgentTool,
-  type AgentToolCall,
-  type AgentToolCallOutcome,
-  type AgentToolResult,
-  runToolCall,
-} from "@earendil-works/pi-agent-core";
-import type { Api, AssistantMessage, ImageContent, JsonObject, Model, TextContent } from "@earendil-works/pi-ai";
+  createNoOpUIContext,
+  type ExtensionCoreBindings,
+  loadToolExtensions,
+  ToolExtensionRunner,
+} from "./extension-loader.js";
+import { readPluginSettings } from "./package-store.js";
 import {
   createBashToolDefinition,
   createEditToolDefinition,
@@ -19,27 +21,23 @@ import {
   createReadToolDefinition,
   createSyntheticSourceInfo,
   createWriteToolDefinition,
-  DEFAULT_MAX_BYTES,
-  DEFAULT_MAX_LINES,
-  DefaultResourceLoader,
-  type ExecuteToolOptions,
-  ExtensionRunner,
-  type ExtensionUIContext,
-  formatSize,
-  ModelRegistry,
-  ModelRuntime,
-  type RegisteredTool,
-  SessionManager,
-  SettingsManager,
-  type ToolDefinition,
-  type ToolInfo,
-  truncateHead,
-  truncateTail,
-  wrapRegisteredTool,
-} from "@earendil-works/pi-coding-agent";
-import type { CallToolResult, Tool as McpTool } from "@modelcontextprotocol/sdk/types.js";
-import { ErrorCode, McpError } from "@modelcontextprotocol/sdk/types.js";
-import type { PiMcpConfig } from "./config.js";
+  wrapToolDefinition,
+} from "./tools/index.js";
+import type {
+  AgentTool,
+  AgentToolCall,
+  AgentToolCallOutcome,
+  ConfiguredModel,
+  ExecuteToolOptions,
+  ImageContent,
+  JsonObject,
+  RegisteredTool,
+  TextContent,
+  ToolDefinition,
+  ToolInfo,
+  ToolSourceInfo,
+} from "./types.js";
+import { DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, formatSize, truncateHead, truncateTail } from "./utils/truncate.js";
 
 const BUILTIN_TOOL_NAMES = new Set([
   "read",
@@ -71,7 +69,7 @@ interface ManagedToolEntry {
   isBuiltin: boolean;
   definition: ToolDefinition<any, any, any>;
   agentTool: AgentTool<any, any>;
-  sourceInfo: RegisteredTool["sourceInfo"];
+  sourceInfo: ToolSourceInfo;
   mcpTool: McpTool;
   hasObjectOutputSchema: boolean;
 }
@@ -107,7 +105,7 @@ function toMcpObjectOutputSchema(schema: unknown): Record<string, unknown> | und
   return cloned;
 }
 
-function buildConfiguredModel(config: PiMcpConfig): Model<Api> {
+function buildConfiguredModel(config: PiMcpConfig): ConfiguredModel {
   const { modelContext } = config;
   return {
     id: modelContext.modelId,
@@ -133,43 +131,11 @@ function buildConfiguredModel(config: PiMcpConfig): Model<Api> {
   };
 }
 
-function createLoggingNoOpUIContext(baseUi: ExtensionUIContext): ExtensionUIContext {
-  return {
-    ...baseUi,
-    notify: (message, type = "info") => {
-      console.error(`[pi-plugin:${type}] ${message}`);
-    },
-  };
-}
-
-function buildDummyAssistantMessage(model: Model<Api>): AssistantMessage {
-  return {
-    role: "assistant",
-    content: [],
-    api: model.api,
-    provider: model.provider,
-    model: model.id,
-    usage: {
-      input: 0,
-      output: 0,
-      cacheRead: 0,
-      cacheWrite: 0,
-      totalTokens: 0,
-      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-    },
-    stopReason: "toolUse",
-    timestamp: Date.now(),
-  };
-}
-
 export class PiToolRuntime {
   readonly config: PiMcpConfig;
-  private settingsManager!: SettingsManager;
-  private resourceLoader!: DefaultResourceLoader;
-  private sessionManager!: SessionManager;
-  private modelRuntime!: ModelRuntime;
-  private runner!: ExtensionRunner;
-  private currentModel: Model<Api>;
+  private runner!: ToolExtensionRunner;
+  private coreBindings?: ExtensionCoreBindings;
+  private currentModel: ConfiguredModel;
   private currentThinkingLevel: PiMcpConfig["modelContext"]["thinkingLevel"];
 
   private builtinEntries = new Map<string, ManagedToolEntry>();
@@ -197,35 +163,16 @@ export class PiToolRuntime {
 
     mkdirSync(this.config.pluginsDir, { recursive: true });
 
-    this.settingsManager = SettingsManager.create(this.config.cwd, this.config.pluginsDir, {
-      projectTrusted: false,
-    });
-
-    this.resourceLoader = new DefaultResourceLoader({
+    const extensionsResult = await loadToolExtensions({
       cwd: this.config.cwd,
-      agentDir: this.config.pluginsDir,
-      settingsManager: this.settingsManager,
-      noSkills: true,
-      noPromptTemplates: true,
-      noThemes: true,
-      noContextFiles: true,
+      pluginsDir: this.config.pluginsDir,
       additionalExtensionPaths: this.config.plugins.additionalExtensionPaths,
-      packageCommandOutput: "capture",
+      getBindings: () => this.coreBindings,
     });
 
-    await this.resourceLoader.reload();
-
-    this.sessionManager = SessionManager.inMemory(this.config.cwd);
-    this.modelRuntime = await ModelRuntime.create({
-      modelsPath: null,
-      allowModelNetwork: false,
-      refreshOnCreate: false,
-    });
-
-    const extensionsResult = this.resourceLoader.getExtensions();
     this.diagnostics = {
-      extensionErrors: extensionsResult.errors.map((err) => ({ path: err.path, error: err.error })),
-      extensionWarnings: (extensionsResult.warnings ?? []).map((w) => ({ path: w.path, warning: w.warning })),
+      extensionErrors: extensionsResult.errors,
+      extensionWarnings: extensionsResult.warnings,
     };
 
     for (const err of this.diagnostics.extensionErrors) {
@@ -235,17 +182,11 @@ export class PiToolRuntime {
       console.error(`[pi-tools-mcp] Extension warning (${warn.path}): ${warn.warning}`);
     }
 
-    this.runner = new ExtensionRunner(
-      extensionsResult.extensions,
-      extensionsResult.runtime,
-      this.config.cwd,
-      this.sessionManager,
-      new ModelRegistry(this.modelRuntime),
-    );
+    this.runner = new ToolExtensionRunner(extensionsResult.extensions, this.config.cwd);
     this.runner.onError((err) => {
       console.error(`[pi-plugin:error] ${err.extensionPath} (${err.event}): ${err.error}`);
     });
-    this.runner.setUIContext(createLoggingNoOpUIContext(this.runner.getUIContext()), "print");
+    this.runner.setUIContext(createNoOpUIContext());
 
     this.buildBuiltinEntries();
     this.bindExtensionRunner();
@@ -307,11 +248,12 @@ export class PiToolRuntime {
 
   private createEntry(
     definition: ToolDefinition<any, any, any>,
-    sourceInfo: RegisteredTool["sourceInfo"],
+    sourceInfo: ToolSourceInfo,
     isBuiltin: boolean,
   ): ManagedToolEntry {
-    const registered: RegisteredTool = { definition, sourceInfo };
-    const agentTool = wrapRegisteredTool(registered, this.runner);
+    const agentTool = wrapToolDefinition(definition, (toolCallId, signal) =>
+      this.runner.createToolContext(toolCallId, signal),
+    );
     const inputSchema = toJsonSchemaObject(definition.parameters);
     const outputSchema = toMcpObjectOutputSchema(definition.outputSchema);
     const annotations = definition.annotations ?? (isBuiltin ? BUILTIN_MCP_ANNOTATIONS[definition.name] : undefined);
@@ -337,85 +279,53 @@ export class PiToolRuntime {
   }
 
   private bindExtensionRunner(): void {
-    const getEffectiveSettings = () => ({
-      ...this.settingsManager.getSettings(),
-      shellPath: this.config.bash.shellPath ?? this.settingsManager.getShellPath(),
-      shellCommandPrefix: this.config.bash.commandPrefix ?? this.settingsManager.getShellCommandPrefix(),
-      images: {
-        ...this.settingsManager.getSettings().images,
-        autoResize: this.config.modelContext.imageResize.autoResize,
-      },
-    });
+    const getEffectiveSettings = () => {
+      const stored = readPluginSettings(this.config.pluginsDir);
+      const storedImages = isPlainObject(stored.images) ? stored.images : {};
+      return {
+        ...stored,
+        shellPath: this.config.bash.shellPath ?? stored.shellPath,
+        shellCommandPrefix: this.config.bash.commandPrefix ?? stored.shellCommandPrefix,
+        images: {
+          ...storedImages,
+          autoResize: this.config.modelContext.imageResize.autoResize,
+        },
+      };
+    };
 
-    this.runner.bindCore(
-      {
-        sendMessage: (message) => {
-          console.error(`[pi-tools-mcp] Extension sendMessage("${message.customType}") ignored in tool-only MCP mode`);
-        },
-        sendUserMessage: () => {
-          console.error(`[pi-tools-mcp] Extension sendUserMessage() ignored in tool-only MCP mode`);
-        },
-        appendEntry: (customType, data) => {
-          this.sessionManager.appendCustomEntry(customType, data);
-        },
-        appendUsage: ({ kind, provider, model, usage, note }) => {
-          this.sessionManager.appendUsage(kind, provider, model, usage, note);
-        },
-        setSessionName: (name) => {
-          this.sessionManager.appendSessionInfo(name);
-        },
-        getSessionName: () => this.sessionManager.getSessionName(),
-        setLabel: (entryId, label) => {
-          this.sessionManager.appendLabelChange(entryId, label);
-        },
-        getActiveTools: () => [...this.activeToolNames],
-        getAllTools: () => this.getToolInfoList(),
-        getSettings: getEffectiveSettings,
-        setActiveTools: (toolNames) => {
-          this.activeToolNames = toolNames.filter((name) => {
-            const entry = this.allEntries.get(name);
-            return entry !== undefined && entry.definition.exposure !== "hidden";
-          });
-        },
-        refreshTools: () => {
-          this.rebuildToolRegistry();
-        },
-        getCommands: () => [],
-        setModel: async (model) => {
-          this.currentModel = model;
-          return true;
-        },
-        getThinkingLevel: () => this.currentThinkingLevel,
-        setThinkingLevel: (level) => {
-          this.currentThinkingLevel = level;
-        },
+    this.coreBindings = {
+      getSettings: getEffectiveSettings,
+      getActiveTools: () => [...this.activeToolNames],
+      setActiveTools: (toolNames) => {
+        this.activeToolNames = toolNames.filter((name) => {
+          const entry = this.allEntries.get(name);
+          return entry !== undefined && entry.definition.exposure !== "hidden";
+        });
       },
-      {
-        getModel: () => this.currentModel,
-        getScopedModels: () => [],
-        isIdle: () => true,
-        isProjectTrusted: () => true,
-        getSignal: () => undefined,
-        abort: () => {},
-        hasPendingMessages: () => false,
-        shutdown: () => {},
-        getContextUsage: () => {
-          const tokens = this.config.modelContext.simulatedUsedTokens;
-          const contextWindow = this.currentModel.contextWindow;
-          return {
-            tokens,
-            contextWindow,
-            percent: contextWindow > 0 ? (tokens / contextWindow) * 100 : null,
-          };
-        },
-        compact: (options) => {
-          options?.onError?.(new Error("Compaction is not available in standalone MCP mode"));
-        },
-        getSystemPrompt: () => "",
-        executeTool: (callerId, name, args, options) => this.executeNestedToolCall(callerId, name, args, options),
-        getCallableTools: () => this.getCallableAgentTools(),
+      getAllTools: () => this.getToolInfoList(),
+      getModel: () => this.currentModel,
+      setModel: async (model) => {
+        this.currentModel = model;
+        return true;
       },
-    );
+      getThinkingLevel: () => this.currentThinkingLevel,
+      setThinkingLevel: (level) => {
+        this.currentThinkingLevel = level;
+      },
+      getContextUsage: () => {
+        const tokens = this.config.modelContext.simulatedUsedTokens;
+        const contextWindow = this.currentModel.contextWindow;
+        return {
+          tokens,
+          contextWindow,
+          percent: contextWindow > 0 ? (tokens / contextWindow) * 100 : null,
+        };
+      },
+      executeTool: (callerId, name, args, options) => this.executeNestedToolCall(callerId, name, args, options),
+      getCallableTools: () => this.getCallableAgentTools(),
+    };
+
+    this.runner.bindCore(this.coreBindings);
   }
 
   private rebuildToolRegistry(): void {
@@ -510,15 +420,7 @@ export class PiToolRuntime {
     signal?: AbortSignal,
     parentToolCallId?: string,
   ): Promise<AgentToolCallOutcome> {
-    const assistantMessage = buildDummyAssistantMessage(this.currentModel);
-    const context: AgentContext = {
-      messages: [],
-      tools,
-    };
-
     return runToolCall(toolCall, {
-      assistantMessage,
-      context,
       tools,
       signal,
       beforeToolCall: async ({ toolCall: tc, args }) => {
@@ -531,7 +433,7 @@ export class PiToolRuntime {
           toolCallId: tc.id,
           ...(parentToolCallId ? { parentToolCallId } : {}),
           input: args as Record<string, unknown>,
-        } as Parameters<ExtensionRunner["emitToolCall"]>[0]);
+        });
       },
       afterToolCall: async ({ toolCall: tc, args, result, isError }) => {
         if (!this.config.plugins.allowToolCallHooks || !this.runner.hasHandlers("tool_result")) {
@@ -548,7 +450,7 @@ export class PiToolRuntime {
           ...(result.structuredContent === undefined ? {} : { structuredContent: result.structuredContent }),
           isError,
           usage: result.usage,
-        } as Parameters<ExtensionRunner["emitToolResult"]>[0]);
+        });
       },
     });
   }
@@ -557,7 +459,7 @@ export class PiToolRuntime {
     callerId: string,
     name: string,
     args: unknown,
-    options: ExecuteToolOptions,
+    options?: ExecuteToolOptions,
   ): Promise<AgentToolCallOutcome> {
     const callIndex = ++this.nestedCallCounter;
     const toolCall: AgentToolCall = {
@@ -566,7 +468,7 @@ export class PiToolRuntime {
       name,
       arguments: isPlainObject(args) ? (args as JsonObject) : {},
     };
-    return this.runToolWithHooks(toolCall, this.getCallableAgentTools(), options.signal, callerId);
+    return this.runToolWithHooks(toolCall, this.getCallableAgentTools(), options?.signal, callerId);
   }
 
   private applyConfiguredTruncation(
