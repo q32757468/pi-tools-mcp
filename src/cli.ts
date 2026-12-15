@@ -78,7 +78,7 @@ Plugin Sources:
   https://github.com/user/repo
   ./local-tool.ts | ./local-plugin-dir
 `;
-  process.stderr.write(helpText);
+  process.stdout.write(helpText);
 }
 
 function parseCliArgs(argv: string[]): ParsedArgs {
