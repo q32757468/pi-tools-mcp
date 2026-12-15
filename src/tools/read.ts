@@ -1,10 +1,10 @@
 import { constants } from "node:fs";
-import { access as fsAccess, open as fsOpen, readFile as fsReadFile } from "node:fs/promises";
+import { open as fsOpen, readFile as fsReadFile } from "node:fs/promises";
 import { TextDecoder } from "node:util";
 import { Type, type Static } from "typebox";
 import type { ImageContent, ModelImageResizeLimits, TextContent, ToolDefinition } from "../types.js";
 import { detectSupportedImageMimeTypeFromFile, processImage } from "../utils/image-process.js";
-import { findFile, readCandidates } from "../utils/path-utils.js";
+import { checkLocalFileAccess, findFile, readCandidates } from "../utils/path-utils.js";
 import { DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, formatSize, truncateHead, type TruncationResult } from "../utils/truncate.js";
 import { wrapToolDefinition } from "./tool-wrapper.js";
 
@@ -58,7 +58,7 @@ async function* readLocalFileChunks(filePath: string): AsyncIterable<Uint8Array>
 const defaultReadOperations: ReadOperations = {
   readFile: (p) => fsReadFile(p),
   createReadStream: readLocalFileChunks,
-  access: (p) => fsAccess(p, constants.R_OK),
+  access: (p) => checkLocalFileAccess(p, constants.R_OK),
   detectImageMimeType: detectSupportedImageMimeTypeFromFile,
 };
 

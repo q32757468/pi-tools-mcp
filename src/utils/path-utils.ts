@@ -1,5 +1,5 @@
 import { constants, lstatSync } from "node:fs";
-import { access, lstat } from "node:fs/promises";
+import { access, lstat, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { isAbsolute, join, posix, resolve as nodeResolvePath, win32 } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -58,9 +58,19 @@ export function resolvePath(input: string, baseDir: string = process.cwd(), opti
   return isAbsolute(normalized) ? nodeResolvePath(normalized) : nodeResolvePath(normalizedBaseDir, normalized);
 }
 
+/** Check local path access following symlinks consistently across POSIX and Windows. */
+export async function checkLocalFileAccess(absolutePath: string, mode: number = constants.F_OK): Promise<void> {
+  await access(absolutePath, mode);
+  if (process.platform === "win32") {
+    // Windows fs.access checks the reparse point itself without following symlinks;
+    // stat follows the link so dangling symlinks reject with ENOENT like POSIX access().
+    await stat(absolutePath);
+  }
+}
+
 export async function pathExists(filePath: string): Promise<boolean> {
   try {
-    await access(filePath, constants.F_OK);
+    await checkLocalFileAccess(filePath, constants.F_OK);
     return true;
   } catch {
     return false;

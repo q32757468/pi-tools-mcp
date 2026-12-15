@@ -1,10 +1,10 @@
 import { spawn } from "node:child_process";
 import { constants } from "node:fs";
-import { access as fsAccess } from "node:fs/promises";
 import { constants as osConstants } from "node:os";
 import { Type, type Static } from "typebox";
 import type { ExtensionContext, ToolDefinition } from "../types.js";
 import { OutputAccumulator, type OutputSnapshot } from "../utils/output-accumulator.js";
+import { checkLocalFileAccess } from "../utils/path-utils.js";
 import {
   getShellEnv,
   killProcessTree,
@@ -115,7 +115,7 @@ export function createLocalShellOperations(shellName: string, resolveShellConfig
       }
       const shellConfig = resolveShellConfig();
       try {
-        await fsAccess(cwd, constants.F_OK);
+        await checkLocalFileAccess(cwd, constants.F_OK);
       } catch {
         throw new Error(`Working directory does not exist: ${cwd}\nCannot execute ${shellName} commands.`);
       }

@@ -1,7 +1,7 @@
 import * as Diff from "diff";
 import { constants } from "node:fs";
-import { access, readFile } from "node:fs/promises";
-import { findFile, readCandidates } from "./path-utils.js";
+import { readFile } from "node:fs/promises";
+import { checkLocalFileAccess, findFile, readCandidates } from "./path-utils.js";
 
 export function splitBom(content: string): { bom: string; text: string } {
   return content.startsWith("\uFEFF") ? { bom: "\uFEFF", text: content.slice(1) } : { bom: "", text: content };
@@ -606,7 +606,7 @@ export async function computeEditsDiff(
   try {
     const lookup = await findFile(
       readCandidates(targetPath, cwd),
-      (candidate) => access(candidate, constants.R_OK),
+      (candidate) => checkLocalFileAccess(candidate, constants.R_OK),
       "local",
     );
     const { spelling: shown, absolutePath } = lookup.candidate;

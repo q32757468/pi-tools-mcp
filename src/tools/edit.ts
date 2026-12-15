@@ -1,5 +1,5 @@
 import { constants } from "node:fs";
-import { access as fsAccess, readFile as fsReadFile, writeFile as fsWriteFile } from "node:fs/promises";
+import { readFile as fsReadFile, writeFile as fsWriteFile } from "node:fs/promises";
 import { Type, type Static } from "typebox";
 import type { ToolDefinition } from "../types.js";
 import {
@@ -12,7 +12,7 @@ import {
   splitBom,
 } from "../utils/edit-diff.js";
 import { withFileMutationQueues } from "../utils/file-mutation-queue.js";
-import { findFile, readCandidates } from "../utils/path-utils.js";
+import { checkLocalFileAccess, findFile, readCandidates } from "../utils/path-utils.js";
 import { wrapToolDefinition } from "./tool-wrapper.js";
 
 export const editItemSchema = Type.Object({
@@ -52,7 +52,7 @@ export interface EditToolOptions {
 const defaultEditOperations: EditOperations = {
   readFile: (p) => fsReadFile(p),
   writeFile: (p, content) => fsWriteFile(p, content, "utf-8"),
-  access: (p) => fsAccess(p, constants.R_OK | constants.W_OK),
+  access: (p) => checkLocalFileAccess(p, constants.R_OK | constants.W_OK),
 };
 
 function isSingleEditInput(value: unknown): value is Edit {
