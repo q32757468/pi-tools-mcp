@@ -137,6 +137,7 @@ export interface PiMcpConfig {
 }
 
 export type PartialPiMcpConfig = {
+  $schema?: string;
   cwd?: string;
   pluginsDir?: string;
   modelContext?: Partial<Omit<ModelContextConfig, "imageResize">> & {
@@ -425,10 +426,14 @@ const THINKING_LEVEL_VALUES: ThinkingLevel[] = [
   "max",
 ];
 
+/** Public URL of the published JSON Schema for pi-mcp.config.json. */
+export const CONFIG_SCHEMA_URL =
+  "https://raw.githubusercontent.com/q32757468/pi-tools-mcp/main/pi-mcp.config.schema.json";
+
 /** JSON Schema (Draft 2020-12) describing all supported pi-mcp.config.json fields. */
 export const CONFIG_JSON_SCHEMA = {
   $schema: "https://json-schema.org/draft/2020-12/schema",
-  $id: "https://github.com/pi-tools-mcp/pi-mcp.config.schema.json",
+  $id: CONFIG_SCHEMA_URL,
   title: "pi-tools-mcp Configuration",
   description:
     "Configuration file for pi-tools-mcp (pi-mcp.config.json). Lookup order: --config / PI_MCP_CONFIG -> ./pi-mcp.config.json -> ~/.pi-tools-mcp/pi-mcp.config.json -> built-in defaults.",
@@ -648,6 +653,39 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === "object" && !Array.isArray(value);
 }
 
+function levenshteinDistance(a: string, b: string): number {
+  const m = a.length;
+  const n = b.length;
+  const dp: number[] = Array.from({ length: n + 1 }, (_, i) => i);
+  for (let i = 1; i <= m; i++) {
+    let prev = dp[0];
+    dp[0] = i;
+    for (let j = 1; j <= n; j++) {
+      const temp = dp[j];
+      const cost = a[i - 1] === b[j - 1] ? 0 : 1;
+      dp[j] = Math.min(dp[j] + 1, dp[j - 1] + 1, prev + cost);
+      prev = temp;
+    }
+  }
+  return dp[n];
+}
+
+function findClosestKey(key: string, allowed: ReadonlySet<string>): string | undefined {
+  const lower = key.toLowerCase();
+  let bestKey: string | undefined;
+  let bestDistance = Infinity;
+  for (const candidate of allowed) {
+    const dist = levenshteinDistance(lower, candidate.toLowerCase());
+    if (dist < bestDistance) {
+      bestDistance = dist;
+      bestKey = candidate;
+    }
+  }
+  if (!bestKey) return undefined;
+  const maxAllowed = Math.max(2, Math.floor(bestKey.length / 3));
+  return bestDistance <= maxAllowed ? bestKey : undefined;
+}
+
 function checkUnknownKeys(
   obj: Record<string, unknown>,
   allowed: ReadonlySet<string>,
@@ -656,7 +694,10 @@ function checkUnknownKeys(
 ): void {
   for (const key of Object.keys(obj)) {
     if (!allowed.has(key)) {
-      errors.push(`Unknown config key: ${prefix ? `${prefix}.` : ""}${key}`);
+      const fullKey = prefix ? `${prefix}.${key}` : key;
+      const suggestion = findClosestKey(key, allowed);
+      const hint = suggestion ? ` (did you mean "${prefix ? `${prefix}.${suggestion}` : suggestion}"?)` : "";
+      errors.push(`Unknown config key: ${fullKey}${hint}`);
     }
   }
 }
@@ -893,6 +934,7 @@ export function writeDefaultConfigFile(targetPath: string, options: WriteDefault
   }
   const defaults = createDefaultConfig();
   const serializable: PartialPiMcpConfig = {
+    $schema: CONFIG_SCHEMA_URL,
     pluginsDir: "~/.pi-tools-mcp/plugins",
     modelContext: defaults.modelContext,
     bash: {

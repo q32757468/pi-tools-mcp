@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://github.com/pi-tools-mcp/pi-mcp.config.schema.json",
+  "$id": "https://raw.githubusercontent.com/q32757468/pi-tools-mcp/main/pi-mcp.config.schema.json",
   "title": "pi-tools-mcp Configuration",
   "description": "Configuration file for pi-tools-mcp (pi-mcp.config.json). Lookup order: --config / PI_MCP_CONFIG -> ./pi-mcp.config.json -> ~/.pi-tools-mcp/pi-mcp.config.json -> built-in defaults.",
   "type": "object",

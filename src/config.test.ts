@@ -5,6 +5,7 @@ import path from "node:path";
 import { test } from "node:test";
 import {
   CONFIG_JSON_SCHEMA,
+  CONFIG_SCHEMA_URL,
   validateConfigFile,
   validateConfigObject,
   writeDefaultConfigFile,
@@ -12,6 +13,7 @@ import {
 
 test("CONFIG_JSON_SCHEMA describes all top-level and optional config keys", () => {
   assert.equal(CONFIG_JSON_SCHEMA.type, "object");
+  assert.equal(CONFIG_JSON_SCHEMA.$id, CONFIG_SCHEMA_URL);
   assert.equal(CONFIG_JSON_SCHEMA.additionalProperties, false);
   const props = CONFIG_JSON_SCHEMA.properties;
   for (const key of ["$schema", "cwd", "pluginsDir", "modelContext", "bash", "outputLimits", "plugins", "http"]) {
@@ -37,6 +39,7 @@ test("writeDefaultConfigFile protects existing files unless force is true", () =
     writeFileSync(target, '{"cwd": "/custom"}\n', "utf-8");
     writeDefaultConfigFile(target, { force: true });
     const parsed = JSON.parse(readFileSync(target, "utf-8")) as Record<string, unknown>;
+    assert.equal(parsed.$schema, CONFIG_SCHEMA_URL);
     assert.equal(parsed.pluginsDir, "~/.pi-tools-mcp/plugins");
   } finally {
     rmSync(dir, { recursive: true, force: true });
@@ -66,7 +69,10 @@ test("validateConfigObject catches unknown keys, bad types, enums, and emits non
   assert(bad.errors.some((e) => e.includes("modelContext.thinkingLevel")));
   assert(bad.errors.some((e) => e.includes("modelContext.contextWindow")));
   assert(bad.errors.some((e) => e.includes("modelContext.imageResize.jpegQuality")));
-  assert(bad.errors.some((e) => e.includes("plugins.allowToolCallHook")));
+  assert(
+    bad.errors.some((e) => e.includes("plugins.allowToolCallHook") && e.includes('did you mean "plugins.allowToolCallHooks"')),
+    `Expected typo suggestion in: ${bad.errors.join("; ")}`,
+  );
   assert(bad.errors.some((e) => e.includes("http.port")));
   assert(bad.warnings.some((w) => w.includes("allowedHosts")));
 
