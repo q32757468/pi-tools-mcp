@@ -1,7 +1,9 @@
 import { access, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, describe, expect, it } from "./vitest-shim.js";
+import { afterEach, canCreateSymlink, describe, expect, it } from "./vitest-shim.js";
+
+const symlinkSupported = canCreateSymlink();
 import { createEditTool } from "../tools/edit.js";
 import { createWriteTool } from "../tools/write.js";
 import { withFileMutationQueue, withFileMutationQueues } from "../utils/file-mutation-queue.js";
@@ -74,7 +76,7 @@ describe("withFileMutationQueue", () => {
 		expect(order.indexOf("b:start")).toBeLessThan(order.indexOf("a:end"));
 	});
 
-	it("uses the same queue for symlink aliases", async () => {
+	it.skipIf(!symlinkSupported)("uses the same queue for symlink aliases", async () => {
 		const dir = await createTempDir();
 		const targetPath = join(dir, "target.txt");
 		const symlinkPath = join(dir, "alias.txt");
@@ -352,7 +354,9 @@ describe("built-in edit and write tools", () => {
 			],
 			["a name too long", `${"a".repeat(250)} AM.x`, async () => {}],
 		] as const) {
-			it(`never fail on a spelling that doesn't resolve (${kind}), unused by the lookup`, async () => {
+			it.skipIf(kind === "a link loop" && !symlinkSupported)(
+				`never fail on a spelling that doesn't resolve (${kind}), unused by the lookup`,
+				async () => {
 				const dir = await createTempDir();
 				await writeFile(join(dir, name), "before", "utf8");
 				await prepare(dir);

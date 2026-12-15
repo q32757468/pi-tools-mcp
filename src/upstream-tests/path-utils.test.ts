@@ -12,7 +12,9 @@ import {
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
-import { afterEach, beforeEach, describe, expect, it } from "./vitest-shim.js";
+import { afterEach, beforeEach, canCreateSymlink, describe, expect, it } from "./vitest-shim.js";
+
+const symlinkSupported = canCreateSymlink();
 import {
 	expandPath,
 	findExisting,
@@ -334,7 +336,7 @@ describe("path-utils", () => {
 			});
 		});
 
-		it("takes a folder or a dangling link named as written, which lstat sees", async () => {
+		it.skipIf(!symlinkSupported)("takes a folder or a dangling link named as written, which lstat sees", async () => {
 			mkdirSync(join(dir, "a\u00A0b"));
 			symlinkSync("missing", join(dir, "c\u00A0d"));
 			writeFileSync(join(dir, "a b"), "x");

@@ -436,10 +436,15 @@ export default async function (pi: ExtensionAPI) {
       assert.equal(structured?.truncated, false);
       assert.match(structured?.output ?? "", /^1\n/);
 
-      // 4. powershell on non-Windows reports platform error cleanly without crashing
-      const psMissing = await runtime.callMcpTool("powershell", { command: "Write-Output ok" });
-      assert.equal(psMissing.isError, true);
-      assert.match(getFirstText(psMissing), /only available on Windows/);
+      // 4. powershell on non-Windows reports platform error cleanly; on Windows executes normally
+      const psResult = await runtime.callMcpTool("powershell", { command: "Write-Output ok" });
+      if (process.platform !== "win32") {
+        assert.equal(psResult.isError, true);
+        assert.match(getFirstText(psResult), /only available on Windows/);
+      } else {
+        assert.equal(psResult.isError, undefined);
+        assert.match(getFirstText(psResult), /ok/);
+      }
     } finally {
       await runtime.dispose();
     }

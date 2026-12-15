@@ -3,7 +3,10 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, sy
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
-import { afterEach, beforeEach, describe, expect, it, vi } from "./vitest-shim.js";
+import { afterEach, beforeEach, canCreateSymlink, describe, expect, it, vi } from "./vitest-shim.js";
+
+const isWindows = process.platform === "win32";
+const symlinkSupported = canCreateSymlink();
 import type { ExtensionToolContext } from "../types.js";
 import {
 	type BashOperations,
@@ -441,7 +444,7 @@ describe("Coding Agent Tools", () => {
 			expect(readFileSync(testFile, "utf-8")).toBe(originalContent);
 		});
 
-		it("should include EACCES for read-only files", async () => {
+		it.skipIf(isWindows)("should include EACCES for read-only files", async () => {
 			const testFile = join(testDir, "edit-readonly.txt");
 			writeFileSync(testFile, "hello\n");
 			chmodSync(testFile, 0o444);
@@ -480,7 +483,7 @@ describe("Coding Agent Tools", () => {
 			expect(result).toEqual({ error: `Could not edit file: ${missingFile}. Error code: ENOENT.` });
 		});
 
-		it("should include EACCES in diff preview for unreadable files", async () => {
+		it.skipIf(isWindows)("should include EACCES in diff preview for unreadable files", async () => {
 			const unreadableFile = join(testDir, "unreadable-preview.txt");
 			writeFileSync(unreadableFile, "hello\n");
 			chmodSync(unreadableFile, 0o222);
@@ -1073,10 +1076,14 @@ describe("Coding Agent Tools", () => {
 			writeFileSync(join(repo, "migrations", "main", "a.js"), "hello\n");
 			writeFileSync(join(repo, "nested", "migrations", "main", "b.js"), "hello\n");
 			// rg canonicalizes its cwd, so a symlinked path must still anchor the glob.
-			const link = join(testDir, "repo-link");
-			symlinkSync(repo, link);
+			const searchPaths = [repo];
+			if (symlinkSupported) {
+				const link = join(testDir, "repo-link");
+				symlinkSync(repo, link);
+				searchPaths.push(link);
+			}
 
-			for (const searchPath of [repo, link]) {
+			for (const searchPath of searchPaths) {
 				const anchored = await grepTool.execute("test-call-glob-anchored", {
 					pattern: "hello",
 					path: searchPath,
@@ -1448,7 +1455,7 @@ describe("tool paths with Unicode spaces", () => {
 			["a read-only file, for edit", () => chmodSync(join(testDir, written), 0o444)],
 			["a dangling link, for edit", () => symlinkSync("missing", join(testDir, written))],
 		] as const) {
-			it(kind, async () => {
+			it.skipIf(kind.includes("dangling link") && !symlinkSupported)(kind, async () => {
 				writeFileSync(join(testDir, sibling), "before: sibling");
 				if (kind.startsWith("a read-only")) writeFileSync(join(testDir, written), "before: written");
 				prepare();
@@ -1465,7 +1472,7 @@ describe("tool paths with Unicode spaces", () => {
 			});
 		}
 
-		it("an unreadable file, for read", async () => {
+		it.skipIf(isWindows)("an unreadable file, for read", async () => {
 			writeFileSync(join(testDir, sibling), "before: sibling");
 			writeFileSync(join(testDir, written), "before: written");
 			chmodSync(join(testDir, written), 0o200);
@@ -1540,7 +1547,7 @@ describe("tool paths with Unicode spaces", () => {
 		];
 
 		for (const [name, search] of searches) {
-			it(`a dangling link, for ${name}`, async () => {
+			it.skipIf(!symlinkSupported)(`a dangling link, for ${name}`, async () => {
 				symlinkSync("missing", join(testDir, "my\u3000dir"));
 				mkdirSync(join(testDir, "my dir"));
 				writeFileSync(join(testDir, "my dir", "needle.txt"), "needle");
@@ -1549,7 +1556,7 @@ describe("tool paths with Unicode spaces", () => {
 		}
 
 		for (const [name, search] of searches.slice(0, 2)) {
-			it(`a path under a folder it may not enter, for ${name}`, async () => {
+			it.skipIf(isWindows)(`a path under a folder it may not enter, for ${name}`, async () => {
 				mkdirSync(join(testDir, "my\u3000dir"));
 				mkdirSync(join(testDir, "my dir", "sub"), { recursive: true });
 				writeFileSync(join(testDir, "my dir", "sub", "needle.txt"), "needle");
@@ -1568,15 +1575,18 @@ describe("tool paths with Unicode spaces", () => {
 		mkdirSync(join(testDir, "my dir"));
 		writeFileSync(join(testDir, "my dir", "file.md"), "before");
 		const edits = [{ oldText: "before", newText: "after" }];
-		await expect(
-			createEditToolDefinition(testDir).execute(
-				"x",
-				{ path: "my\u3000dir/file.md", edits },
-				undefined,
-				undefined,
-				fakeCtx(testDir),
-			),
-		).rejects.toThrow("ENOTDIR");
+		// On Windows, NTFS reports ENOENT rather than ENOTDIR when traversing through a regular file.
+		if (!isWindows) {
+			await expect(
+				createEditToolDefinition(testDir).execute(
+					"x",
+					{ path: "my\u3000dir/file.md", edits },
+					undefined,
+					undefined,
+					fakeCtx(testDir),
+				),
+			).rejects.toThrow("ENOTDIR");
+		}
 		const writes: string[] = [];
 		const custom = createEditToolDefinition(testDir, {
 			operations: {
@@ -2080,13 +2090,14 @@ describe("tool cwd resolution", () => {
 		const tool = createBashToolDefinition("/", { exposeSessionEnvironment: false });
 		const result = await tool.execute(
 			"test-bash-ctx-cwd",
-			{ command: "pwd" },
+			{ command: isWindows ? "pwd -W" : "pwd" },
 			undefined,
 			undefined,
 			fakeCtx(testDir),
 		);
 		const output = getTextOutput(result);
-		expect(output).toContain(testDir);
+		const expectedCwd = isWindows ? testDir.replace(/\\/g, "/") : testDir;
+		expect(output).toContain(expectedCwd);
 	});
 });
 

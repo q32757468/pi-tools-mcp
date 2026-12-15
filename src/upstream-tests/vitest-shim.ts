@@ -1,4 +1,7 @@
 import assert from "node:assert/strict";
+import { mkdtempSync, rmSync, symlinkSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { after, afterEach, before, beforeEach, describe, it } from "node:test";
 import { inspect } from "node:util";
 
@@ -510,6 +513,21 @@ export const test = Object.assign(
 		each: eachImpl,
 	},
 );
+
+export function canCreateSymlink(): boolean {
+	if (process.platform !== "win32") return true;
+	const probeDir = mkdtempSync(join(tmpdir(), "pi-symlink-probe-"));
+	try {
+		symlinkSync("missing", join(probeDir, "link"));
+		return true;
+	} catch (error) {
+		const code = (error as NodeJS.ErrnoException)?.code;
+		if (code === "EPERM" || code === "EACCES") return false;
+		throw error;
+	} finally {
+		rmSync(probeDir, { recursive: true, force: true });
+	}
+}
 
 export { test as it };
 export { after as afterAll, afterEach, before as beforeAll, beforeEach, describe };
