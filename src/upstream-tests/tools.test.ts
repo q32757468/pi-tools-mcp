@@ -228,9 +228,6 @@ describe("Coding Agent Tools", () => {
 			});
 		});
 
-		// Requires Pi TUI ToolExecutionComponent & initTheme (not shipped in standalone MCP runtime).
-		it.skipIf(true)("should keep a text-only model's image warning out of what the model gets", async () => {});
-
 		it("should read BMP files from disk as PNG image attachments", async () => {
 			const testFile = join(testDir, "image.bmp");
 			writeFileSync(testFile, createTinyBmp1x1Red24bpp());
@@ -645,14 +642,80 @@ describe("Coding Agent Tools", () => {
 			);
 		});
 
-		// The 4 tests below rely on Vitest vi.spyOn(shellModule, "getShellConfig") over immutable ESM namespace exports.
-		it.skipIf(true)("should handle process spawn errors", async () => {});
-		it.skipIf(true)("should pass shellPath through to shell resolution", async () => {});
-		it.skipIf(true)(
-			"should look the shell up once per operations instance on Windows, per command elsewhere",
-			async () => {},
-		);
-		it.skipIf(true)("should send commands over stdin when shell resolution requires it", async () => {});
+		it("should handle process spawn errors", async () => {
+			const bashWithBadShell = createBashTool(testDir, {
+				operations: createLocalBashOperations({
+					resolveShellConfig: () => ({
+						shell: "/nonexistent-shell-path-xyz123",
+						args: ["-c"],
+					}),
+				}),
+			});
+
+			await expect(bashWithBadShell.execute("test-call-12", { command: "echo test" })).rejects.toThrow(/ENOENT/);
+		});
+
+		it("should pass shellPath through to shell resolution", async () => {
+			const resolveShellConfig = vi.fn((customShellPath?: string) => shellModule.getShellConfig(customShellPath));
+			const bashWithCustomShell = createBashTool(testDir, {
+				shellPath: "/custom/bash",
+				operations: {
+					exec: async () => ({ exitCode: 0 }),
+				},
+			});
+
+			await bashWithCustomShell.execute("test-call-12b", { command: "echo test" });
+			expect(resolveShellConfig).not.toHaveBeenCalled();
+
+			await expect(
+				createBashTool(testDir, { shellPath: "/custom/bash" }).execute("test-call-12c", {
+					command: "echo test",
+				}),
+			).rejects.toThrow("Custom shell path not found: /custom/bash");
+
+			const ops = createLocalBashOperations({ shellPath: "/custom/bash", resolveShellConfig });
+			await expect(
+				ops.exec("echo test", testDir, {
+					onData: () => {},
+				}),
+			).rejects.toThrow("Custom shell path not found: /custom/bash");
+			expect(resolveShellConfig).toHaveBeenCalledWith("/custom/bash");
+		});
+
+		// On Windows only: there a lookup may start where.exe and git; on Unix it stays an access() call per command.
+		it("should look the shell up once per operations instance on Windows, per command elsewhere", async () => {
+			const resolveShellConfig = vi.fn(() => ({ shell: process.execPath, args: ["-e", ""] }));
+			const ops = createLocalBashOperations({ resolveShellConfig });
+			await ops.exec("first", testDir, { onData: () => {} });
+			await ops.exec("second", testDir, { onData: () => {} });
+			expect(resolveShellConfig).toHaveBeenCalledTimes(process.platform === "win32" ? 1 : 2);
+		});
+
+		it("should send commands over stdin when shell resolution requires it", async () => {
+			const ops = createLocalBashOperations({
+				shellPath: "C:\\Windows\\System32\\bash.exe",
+				resolveShellConfig: () => ({
+					shell: process.execPath,
+					args: [
+						"-e",
+						'let input = ""; process.stdin.setEncoding("utf8"); process.stdin.on("data", (chunk) => { input += chunk; }); process.stdin.on("end", () => { process.stdout.write(input); });',
+					],
+					commandTransport: "stdin",
+				}),
+			});
+			const chunks: Buffer[] = [];
+			const nameExpansion = "$" + "{name}";
+			const countExpansion = "$" + "{count}";
+			const iExpansion = "$" + "{i}";
+			const command = `name='World'; echo "Hello, ${nameExpansion}!"; count=3; for i in $(seq 1 ${countExpansion}); do echo "Iteration ${iExpansion} of ${countExpansion}"; done`;
+
+			const result = await ops.exec(command, testDir, {
+				onData: (data) => chunks.push(data),
+			});
+
+			expect(result.exitCode).toBe(0);
+			expect(Buffer.concat(chunks).toString("utf-8")).toBe(command);
+		});
 
 		it("should resolve legacy WSL bash.exe to stdin command transport", () => {
 			if (process.platform === "win32") return;
@@ -820,9 +883,6 @@ describe("Coding Agent Tools", () => {
 			expect(Buffer.concat(chunks).toString("utf-8").trim()).toBe("from-local-ops");
 		});
 
-		// Tests internal Pi executeBashWithOperations runner (not part of standalone MCP tool exports).
-		it.skipIf(true)("should preserve executeBash sanitization when using local bash operations", async () => {});
-
 		it("should persist full output when truncation happens by line count only", async () => {
 			const bash = createBashTool(testDir);
 			const result = await bash.execute("test-call-line-truncation", { command: "seq 3000" });
@@ -845,8 +905,6 @@ describe("Coding Agent Tools", () => {
 			expect(fullOutput).toContain("1\n2\n3");
 			expect(fullOutput).toContain("2998\n2999\n3000");
 		});
-
-		it.skipIf(true)("executeBash should persist full output when truncation happens by line count only", async () => {});
 	});
 
 	describe("grep tool", () => {

@@ -1,5 +1,5 @@
 import { win32 } from "node:path";
-import { cacheShellConfig, getPowerShellConfig, getShellEnv } from "../utils/shell.js";
+import { cacheShellConfig, getPowerShellConfig, getShellEnv, type ShellConfig } from "../utils/shell.js";
 import {
   type BashOperations,
   type BashSpawnContext,
@@ -25,8 +25,13 @@ export type PowerShellToolInput = BashToolInput;
 
 export type PowerShellToolOptions = Pick<BashToolOptions, "operations" | "exposeSessionEnvironment" | "spawnHook">;
 
-export function createLocalPowerShellOperations(): PowerShellOperations {
-  const resolveShellConfig = cacheShellConfig(getPowerShellConfig);
+export interface LocalPowerShellOperationsOptions {
+  /** @internal Optional shell config resolver override used by tests instead of ESM module mocks. */
+  resolveShellConfig?: () => ShellConfig;
+}
+
+export function createLocalPowerShellOperations(localOptions?: LocalPowerShellOperationsOptions): PowerShellOperations {
+  const resolveShellConfig = cacheShellConfig(localOptions?.resolveShellConfig ?? getPowerShellConfig);
   return {
     exec: async (command, cwd, options) => {
       const shellConfig = resolveShellConfig();

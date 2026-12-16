@@ -1,4 +1,4 @@
-import { cacheShellConfig, getShellConfig } from "../utils/shell.js";
+import { cacheShellConfig, getShellConfig, type ShellConfig } from "../utils/shell.js";
 import {
   type BashOperations,
   type BashSpawnContext,
@@ -15,11 +15,19 @@ import { wrapToolDefinition } from "./tool-wrapper.js";
 
 export type { BashOperations, BashSpawnContext, BashSpawnHook, BashToolDetails, BashToolInput, BashToolOptions, BashToolOutput };
 
-export function createLocalBashOperations(options?: { shellPath?: string } | string): BashOperations {
+export interface LocalBashOperationsOptions {
+  shellPath?: string;
+  /** @internal Optional shell config resolver override used by tests instead of ESM spies. */
+  resolveShellConfig?: (shellPath?: string) => ShellConfig;
+}
+
+export function createLocalBashOperations(options?: LocalBashOperationsOptions | string): BashOperations {
   const shellPath = typeof options === "string" ? options : options?.shellPath;
+  const resolveShellConfig = typeof options === "string" ? undefined : options?.resolveShellConfig;
+  const resolve = resolveShellConfig ?? getShellConfig;
   return createLocalShellOperations(
     "bash",
-    cacheShellConfig(() => getShellConfig(shellPath)),
+    cacheShellConfig(() => resolve(shellPath)),
   );
 }
 

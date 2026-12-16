@@ -1,10 +1,10 @@
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { afterAll, describe, expect, it } from "./vitest-shim.js";
-import { createReadToolDefinition, type ReadOperations } from "../tools/read.js";
+import { createLocalReadOperations, createReadToolDefinition, type ReadOperations } from "../tools/read.js";
 import { DEFAULT_MAX_BYTES, formatSize, type TruncationResult, truncateHead } from "../utils/truncate.js";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -209,10 +209,74 @@ describe("read tool streaming", () => {
 		);
 	});
 
-	// The 3 tests below rely on Vitest vi.mock("util") / vi.mock("fs/promises") built-in module mocks.
-	it.skipIf(true)("reads a local file up to its size when opened, like fs.readFile", async () => {});
-	it.skipIf(true)("rejects without an unhandled stream error when aborted while opening a local file", async () => {});
-	it.skipIf(true)("stops reading a local file when aborted mid-read", async () => {});
+	it("reads a local file up to its size when opened, like fs.readFile", async () => {
+		const path = join(tempDir, "growing.txt");
+		// Larger than one 64 KB stream chunk, so the append lands before the stream reaches the end.
+		writeFileSync(path, `head\n${"x".repeat(200_000)}`);
+		let appended = false;
+		const tool = createReadToolDefinition(tempDir, {
+			operations: createLocalReadOperations({
+				onStreamChunk: () => {
+					if (appended) return;
+					appended = true;
+					appendFileSync(path, "\nadded");
+				},
+			}),
+		});
+		const result = await tool.execute("call", { path, limit: 1 }, undefined, undefined, undefined as never);
+		expect(result.content[0]).toEqual({
+			type: "text",
+			text: "head\n\n[1 more lines in file. Use offset=2 to continue.]",
+		});
+	});
+
+	// #11956
+	it("rejects without an unhandled stream error when aborted while opening a local file", async () => {
+		const path = join(tempDir, "abort-on-open.txt");
+		writeFileSync(path, "line\n");
+		const controller = new AbortController();
+		const uncaught: unknown[] = [];
+		const onUncaught = (error: unknown) => uncaught.push(error);
+		process.on("uncaughtException", onUncaught);
+		try {
+			const tool = createReadToolDefinition(tempDir, {
+				operations: createLocalReadOperations({
+					onBeforeOpen: () => {
+						controller.abort();
+					},
+				}),
+			});
+			await expect(tool.execute("call", { path }, controller.signal, undefined, undefined as never)).rejects.toThrow(
+				"Operation aborted",
+			);
+			// The stream's 'error' would be emitted on a later tick.
+			await new Promise((resolve) => setTimeout(resolve, 20));
+		} finally {
+			process.off("uncaughtException", onUncaught);
+		}
+		expect(uncaught).toEqual([]);
+	});
+
+	it("stops reading a local file when aborted mid-read", async () => {
+		const path = join(tempDir, "abort-mid-read.txt");
+		// Many 64 KB stream chunks, so the abort lands with most of the file unread.
+		writeFileSync(path, "x".repeat(1024 * 1024));
+		const controller = new AbortController();
+		let chunksRead = 0;
+		const tool = createReadToolDefinition(tempDir, {
+			operations: createLocalReadOperations({
+				onStreamChunk: () => {
+					chunksRead++;
+					controller.abort();
+				},
+			}),
+		});
+		await expect(tool.execute("call", { path }, controller.signal, undefined, undefined as never)).rejects.toThrow(
+			"Operation aborted",
+		);
+		await new Promise((resolve) => setTimeout(resolve, 20));
+		expect(chunksRead).toBe(1);
+	});
 
 	it("reads a 200 MB line with a 64 MB heap", () => {
 		// A child process, so a regression that stores the whole line runs out of memory instead of passing.

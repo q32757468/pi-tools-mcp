@@ -44,23 +44,46 @@ export interface ReadToolOptions {
   operations?: ReadOperations;
 }
 
-async function* readLocalFileChunks(filePath: string): AsyncIterable<Uint8Array> {
+export interface LocalReadOperationsOptions {
+  /** @internal Test hook invoked right before opening a local file (simulates open-time abort races). */
+  onBeforeOpen?: (filePath: string) => void;
+  /** @internal Test hook invoked for each chunk read from a local file stream. */
+  onStreamChunk?: (chunk: Uint8Array) => void;
+}
+
+async function* readLocalFileChunks(
+  filePath: string,
+  options?: LocalReadOperationsOptions,
+): AsyncIterable<Uint8Array> {
+  options?.onBeforeOpen?.(filePath);
   const handle = await fsOpen(filePath, "r");
   try {
     const stats = await handle.stat();
     const end = stats.isFile() && stats.size > 0 ? stats.size - 1 : undefined;
-    yield* handle.createReadStream({ end, autoClose: false });
+    const stream = handle.createReadStream({ end, autoClose: false });
+    if (!options?.onStreamChunk) {
+      yield* stream;
+      return;
+    }
+    for await (const chunk of stream) {
+      options.onStreamChunk(chunk);
+      yield chunk;
+    }
   } finally {
     await handle.close();
   }
 }
 
-const defaultReadOperations: ReadOperations = {
-  readFile: (p) => fsReadFile(p),
-  createReadStream: readLocalFileChunks,
-  access: (p) => checkLocalFileAccess(p, constants.R_OK),
-  detectImageMimeType: detectSupportedImageMimeTypeFromFile,
-};
+export function createLocalReadOperations(options?: LocalReadOperationsOptions): ReadOperations {
+  return {
+    readFile: (p) => fsReadFile(p),
+    createReadStream: (p) => readLocalFileChunks(p, options),
+    access: (p) => checkLocalFileAccess(p, constants.R_OK),
+    detectImageMimeType: detectSupportedImageMimeTypeFromFile,
+  };
+}
+
+const defaultReadOperations: ReadOperations = createLocalReadOperations();
 
 function isStreamableRange(offset?: number, limit?: number): boolean {
   return (

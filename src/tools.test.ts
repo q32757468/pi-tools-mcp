@@ -9,6 +9,7 @@ import { PiToolRuntime } from "./runtime.js";
 import { createFindToolDefinition } from "./tools/find.js";
 import { createGrepToolDefinition } from "./tools/grep.js";
 import { createPowerShellToolDefinition } from "./tools/powershell.js";
+import { createReadToolDefinition } from "./tools/read.js";
 import { validateToolArguments } from "./utils/schema-validate.js";
 
 function getFirstText(result: { content: Array<{ type: string; text?: string }> }): string {
@@ -485,5 +486,27 @@ export default async function (pi: ExtensionAPI) {
     assert.equal(capturedEnv?.PI_REASONING_LEVEL, "low");
     assert.match(getFirstText(psOut), /ps-output-ok/);
     assert.equal((psOut.structuredContent as { exit_code?: number } | undefined)?.exit_code, 0);
+  });
+
+  it("keeps image attachment and marks details when model only accepts text input", async () => {
+    const workspace = mkdtempSync(path.join(tmpdir(), "pi-mcp-text-model-img-"));
+    cleanupPaths.push(workspace);
+
+    const png1x1 = Buffer.from(
+      "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGNgYGD4DwABBAEAX+XDSwAAAABJRU5ErkJggg==",
+      "base64",
+    );
+    const imgPath = path.join(workspace, "tiny.png");
+    writeFileSync(imgPath, png1x1);
+
+    const readDef = createReadToolDefinition(workspace);
+    const result = await readDef.execute("read-img-text-model", { path: imgPath }, undefined, undefined, {
+      cwd: workspace,
+      model: { id: "text-only", input: ["text"] },
+    } as never);
+
+    assert.equal(getFirstText(result), "Read image file [image/png]");
+    assert.equal(result.content.some((block) => block.type === "image"), true);
+    assert.deepEqual(result.details, { imageUnsupportedByModel: "text-only" });
   });
 });

@@ -27,9 +27,40 @@ afterEach(() => {
 });
 
 describe("powershell resolution", () => {
-	// Requires Windows + Vitest vi.mock("../src/utils/shell.ts") override; skipped under non-Windows / node:test.
-	it.skipIf(true)("looks PowerShell up once per operations instance while it exists", async () => {});
-	it.skipIf(true)("looks PowerShell up again when the one found is gone", async () => {});
+	const execIgnoringFailure = async (operations: ReturnType<typeof createLocalPowerShellOperations>) => {
+		await operations.exec("1", process.cwd(), { onData: () => {} }).catch(() => {});
+	};
+
+	it.runIf(process.platform === "win32")(
+		"looks PowerShell up once per operations instance while it exists",
+		async () => {
+			// Any existing file works: the command fails, the lookup count is what matters.
+			let lookups = 0;
+			const resolveShellConfig = () => {
+				lookups++;
+				return { shell: process.execPath, args: [...POWERSHELL_ARGS] };
+			};
+			const operations = createLocalPowerShellOperations({ resolveShellConfig });
+			await execIgnoringFailure(operations);
+			await execIgnoringFailure(operations);
+			expect(lookups).toBe(1);
+
+			await execIgnoringFailure(createLocalPowerShellOperations({ resolveShellConfig }));
+			expect(lookups).toBe(2);
+		},
+	);
+
+	it.runIf(process.platform === "win32")("looks PowerShell up again when the one found is gone", async () => {
+		let lookups = 0;
+		const resolveShellConfig = () => {
+			lookups++;
+			return { shell: win32.join("Z:\\pi-missing", "pwsh.exe"), args: [...POWERSHELL_ARGS] };
+		};
+		const operations = createLocalPowerShellOperations({ resolveShellConfig });
+		await execIgnoringFailure(operations);
+		await execIgnoringFailure(operations);
+		expect(lookups).toBe(2);
+	});
 });
 
 describe("powershell tool", () => {
