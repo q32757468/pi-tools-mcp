@@ -1,3 +1,4 @@
+import type { Request, Response } from "express";
 import { randomUUID } from "node:crypto";
 import type { Server as HttpServer } from "node:http";
 import { createMcpExpressApp } from "@modelcontextprotocol/sdk/server/express.js";
@@ -10,6 +11,7 @@ import {
   ListToolsRequestSchema,
 } from "@modelcontextprotocol/sdk/types.js";
 import { type HttpServerConfig, PACKAGE_VERSION } from "./config.js";
+import { createHttpAuthController, type HttpAuthController } from "./http-auth.js";
 import type { PiToolRuntime } from "./runtime.js";
 
 export const SERVER_INFO = {
@@ -76,6 +78,7 @@ export interface RunningHttpServer {
   port: number;
   host: string;
   path: string;
+  authMethods: string[];
   close: () => Promise<void>;
 }
 
@@ -83,6 +86,7 @@ interface HttpSessionEntry {
   server: Server;
   transport: StreamableHTTPServerTransport;
   unsubscribeTools: () => void;
+  principalKey?: string;
 }
 
 function sendJsonRpcError(res: { status: (code: number) => { json: (body: unknown) => void } }, status: number, code: number, message: string): void {
@@ -93,27 +97,70 @@ function sendJsonRpcError(res: { status: (code: number) => { json: (body: unknow
   });
 }
 
+function verifySessionPrincipal(
+  existing: HttpSessionEntry,
+  req: Request,
+  res: Response,
+  authController: HttpAuthController,
+): boolean {
+  if (!authController.enabled || !existing.principalKey) {
+    return true;
+  }
+  const currentPrincipal = authController.getPrincipalKey(req);
+  if (currentPrincipal !== existing.principalKey) {
+    sendJsonRpcError(res, 403, -32001, "Forbidden: session belongs to a different authenticated principal");
+    return false;
+  }
+  return true;
+}
+
 export async function startHttpServer(
   runtime: PiToolRuntime,
   httpConfig: HttpServerConfig,
 ): Promise<RunningHttpServer> {
+  const authController = createHttpAuthController(httpConfig);
+  if (authController.ephemeralSigningSecret) {
+    console.warn(
+      "[pi-tools-mcp] Warning: http.auth.oauth.signingSecret is not set; generated an ephemeral per-process secret (issued tokens become invalid on restart).",
+    );
+  }
+
   const app = createMcpExpressApp({
     host: httpConfig.host,
     allowedHosts: httpConfig.allowedHosts,
   });
 
   const sessions = new Map<string, HttpSessionEntry>();
+  const hostForUrl = httpConfig.host === "0.0.0.0" ? "127.0.0.1" : httpConfig.host;
+  let actualPort = httpConfig.port;
 
-  app.get("/health", (_req, res) => {
+  authController.installDiscoveryAndTokenRoutes(app, () => `http://${hostForUrl}:${actualPort}`);
+
+  const sendHealth = (req: Request, res: Response) => {
+    if (authController.enabled) {
+      res.setHeader("Cache-Control", "no-store, private");
+      res.setHeader("Pragma", "no-cache");
+      res.vary("Authorization");
+      if (httpConfig.auth?.apiKeys?.header) {
+        res.vary(httpConfig.auth.apiKeys.header);
+      }
+    }
+    const includeTools = !authController.enabled || authController.protectHealth || authController.authenticateRequest(req).authenticated;
     res.json({
       status: "ok",
       server: SERVER_INFO,
-      tools: runtime.listMcpTools().map((t) => t.name),
+      ...(includeTools ? { tools: runtime.listMcpTools().map((t) => t.name) } : {}),
     });
-  });
+  };
+
+  if (authController.protectHealth) {
+    app.get("/health", authController.requireAuthMiddleware, sendHealth);
+  } else {
+    app.get("/health", sendHealth);
+  }
 
   if (httpConfig.stateless) {
-    app.post(httpConfig.path, async (req, res) => {
+    app.post(httpConfig.path, authController.requireAuthMiddleware, async (req, res) => {
       const server = createMcpServer(runtime);
       const transport = new StreamableHTTPServerTransport({
         sessionIdGenerator: undefined,
@@ -135,15 +182,15 @@ export async function startHttpServer(
       }
     });
 
-    app.get(httpConfig.path, (_req, res) => {
+    app.get(httpConfig.path, authController.requireAuthMiddleware, (_req, res) => {
       sendJsonRpcError(res, 405, -32000, "Method not allowed in stateless mode");
     });
 
-    app.delete(httpConfig.path, (_req, res) => {
+    app.delete(httpConfig.path, authController.requireAuthMiddleware, (_req, res) => {
       sendJsonRpcError(res, 405, -32000, "Method not allowed in stateless mode");
     });
   } else {
-    app.post(httpConfig.path, async (req, res) => {
+    app.post(httpConfig.path, authController.requireAuthMiddleware, async (req, res) => {
       const sessionIdHeader = req.headers["mcp-session-id"];
       const sessionId = Array.isArray(sessionIdHeader) ? sessionIdHeader[0] : sessionIdHeader;
 
@@ -152,6 +199,9 @@ export async function startHttpServer(
           const existing = sessions.get(sessionId);
           if (!existing) {
             sendJsonRpcError(res, 404, -32001, "Session not found");
+            return;
+          }
+          if (!verifySessionPrincipal(existing, req, res, authController)) {
             return;
           }
           await existing.transport.handleRequest(req, res, req.body);
@@ -163,6 +213,7 @@ export async function startHttpServer(
           return;
         }
 
+        const principalKey = authController.getPrincipalKey(req);
         const server = createMcpServer(runtime);
         let entry: HttpSessionEntry | undefined;
         const transport = new StreamableHTTPServerTransport({
@@ -171,7 +222,7 @@ export async function startHttpServer(
             const unsubscribeTools = runtime.onToolsChanged(() => {
               void server.sendToolListChanged().catch(() => {});
             });
-            entry = { server, transport, unsubscribeTools };
+            entry = { server, transport, unsubscribeTools, principalKey };
             sessions.set(id, entry);
           },
         });
@@ -198,7 +249,7 @@ export async function startHttpServer(
       }
     });
 
-    app.get(httpConfig.path, async (req, res) => {
+    app.get(httpConfig.path, authController.requireAuthMiddleware, async (req, res) => {
       const sessionIdHeader = req.headers["mcp-session-id"];
       const sessionId = Array.isArray(sessionIdHeader) ? sessionIdHeader[0] : sessionIdHeader;
       if (!sessionId) {
@@ -208,12 +259,15 @@ export async function startHttpServer(
       const existing = sessions.get(sessionId);
       if (!existing) {
         sendJsonRpcError(res, 404, -32001, "Session not found");
+        return;
+      }
+      if (!verifySessionPrincipal(existing, req, res, authController)) {
         return;
       }
       await existing.transport.handleRequest(req, res);
     });
 
-    app.delete(httpConfig.path, async (req, res) => {
+    app.delete(httpConfig.path, authController.requireAuthMiddleware, async (req, res) => {
       const sessionIdHeader = req.headers["mcp-session-id"];
       const sessionId = Array.isArray(sessionIdHeader) ? sessionIdHeader[0] : sessionIdHeader;
       if (!sessionId) {
@@ -223,6 +277,9 @@ export async function startHttpServer(
       const existing = sessions.get(sessionId);
       if (!existing) {
         sendJsonRpcError(res, 404, -32001, "Session not found");
+        return;
+      }
+      if (!verifySessionPrincipal(existing, req, res, authController)) {
         return;
       }
       await existing.transport.handleRequest(req, res);
@@ -235,8 +292,7 @@ export async function startHttpServer(
   });
 
   const address = httpServer.address();
-  const actualPort = typeof address === "object" && address ? address.port : httpConfig.port;
-  const hostForUrl = httpConfig.host === "0.0.0.0" ? "127.0.0.1" : httpConfig.host;
+  actualPort = typeof address === "object" && address ? address.port : httpConfig.port;
   const url = `http://${hostForUrl}:${actualPort}${httpConfig.path}`;
 
   let closed = false;
@@ -259,6 +315,7 @@ export async function startHttpServer(
     port: actualPort,
     host: httpConfig.host,
     path: httpConfig.path,
+    authMethods: authController.methods,
     close,
   };
 }

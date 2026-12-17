@@ -1,11 +1,13 @@
 import assert from "node:assert/strict";
 import { execFile, spawn } from "node:child_process";
+import { createHmac } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
 import { homedir, tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, it } from "node:test";
 import { promisify } from "node:util";
+import { ClientCredentialsProvider } from "@modelcontextprotocol/sdk/client/auth-extensions.js";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
@@ -679,5 +681,585 @@ export default function (pi: ExtensionAPI) {
     const loadedPartial = loadConfig({ configPath: partialPath });
     assert.equal(loadedPartial.config.pluginsDir, expectedDefaultPluginsDir);
     assert.equal(loadedPartial.config.modelContext.contextWindow, 100_000);
+  });
+
+  it("supports coexisting HTTP auth (OAuth client_credentials, Bearer, API key, Basic) and session principal binding", async () => {
+    const workspace = createTempDir("pi-mcp-http-auth-ws-");
+    const pluginsDir = createTempDir("pi-mcp-http-auth-plugins-");
+    cleanupPaths.push(workspace, pluginsDir);
+
+    const signingSecret = "test-hmac-signing-secret-at-least-32-bytes";
+    const baseCfg = createDefaultConfig(workspace);
+    baseCfg.cwd = workspace;
+    baseCfg.pluginsDir = pluginsDir;
+
+    const runtime = new PiToolRuntime(baseCfg);
+    await runtime.initialize();
+
+    const server = await startHttpServer(runtime, {
+      host: "127.0.0.1",
+      port: 0,
+      path: "/mcp",
+      stateless: false,
+      auth: {
+        protectHealth: false,
+        oauth: {
+          enabled: true,
+          tokenEndpointPath: "/oauth/token",
+          tokenTtlSeconds: 300,
+          signingSecret,
+          clients: [
+            { clientId: "client-a", clientSecret: "secret-a", scopes: ["mcp:tools"] },
+            { clientId: "client-b", clientSecret: "secret-b" },
+          ],
+        },
+        bearerTokens: ["static-bearer-token"],
+        apiKeys: {
+          header: "X-API-Key",
+          keys: ["static-api-key"],
+        },
+        basic: [{ username: "basic-user", password: "basic-password" }],
+      },
+    });
+
+    try {
+      assert.deepEqual(server.authMethods, ["oauth", "bearer", "api-key", "basic"]);
+      const origin = new URL(server.url).origin;
+
+      // 1. Unauthenticated /mcp returns 401 with Bearer (resource_metadata) + Basic challenges
+      const unauthRes = await fetch(server.url, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: {} }),
+      });
+      assert.equal(unauthRes.status, 401);
+      const wwwAuth = unauthRes.headers.get("www-authenticate") ?? "";
+      assert.match(wwwAuth, /^Bearer /);
+      assert.match(wwwAuth, new RegExp(`resource_metadata="${origin}/\\.well-known/oauth-protected-resource/mcp"`));
+      assert.match(wwwAuth, /Basic realm="pi-tools-mcp"/);
+
+      // 2. /health hides tools when unauthenticated, includes tools when authenticated, and prevents shared caching
+      const healthAnon = await fetch(`${origin}/health`);
+      assert.equal(healthAnon.status, 200);
+      assert.match(healthAnon.headers.get("cache-control") ?? "", /no-store/);
+      assert.match(healthAnon.headers.get("cache-control") ?? "", /private/);
+      assert.match(healthAnon.headers.get("vary") ?? "", /authorization/i);
+      assert.match(healthAnon.headers.get("vary") ?? "", /x-api-key/i);
+      const healthAnonBody = (await healthAnon.json()) as { status: string; tools?: string[] };
+      assert.equal(healthAnonBody.status, "ok");
+      assert.equal(healthAnonBody.tools, undefined);
+
+      const healthAuthed = await fetch(`${origin}/health`, {
+        headers: { "X-API-Key": "static-api-key" },
+      });
+      assert.equal(healthAuthed.status, 200);
+      assert.match(healthAuthed.headers.get("cache-control") ?? "", /no-store/);
+      const healthAuthedBody = (await healthAuthed.json()) as { status: string; tools?: string[] };
+      assert.ok(Array.isArray(healthAuthedBody.tools) && healthAuthedBody.tools.includes("read"));
+
+      // 3. OAuth discovery metadata endpoints
+      const prmRes = await fetch(`${origin}/.well-known/oauth-protected-resource/mcp`);
+      assert.equal(prmRes.status, 200);
+      const prmJson = (await prmRes.json()) as { resource: string; authorization_servers: string[] };
+      assert.equal(prmJson.resource, server.url);
+      assert.deepEqual(prmJson.authorization_servers, [origin]);
+
+      const asRes = await fetch(`${origin}/.well-known/oauth-authorization-server`);
+      assert.equal(asRes.status, 200);
+      const asJson = (await asRes.json()) as {
+        issuer: string;
+        token_endpoint: string;
+        grant_types_supported: string[];
+      };
+      assert.equal(asJson.issuer, origin);
+      assert.equal(asJson.token_endpoint, `${origin}/oauth/token`);
+      assert.deepEqual(asJson.grant_types_supported, ["client_credentials"]);
+
+      // 4. OAuth /oauth/token error cases & client_secret_post
+      const badSecretRes = await fetch(`${origin}/oauth/token`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/x-www-form-urlencoded",
+          Authorization: `Basic ${Buffer.from("client-a:wrong-secret").toString("base64")}`,
+        },
+        body: new URLSearchParams({ grant_type: "client_credentials" }),
+      });
+      assert.equal(badSecretRes.status, 401);
+      assert.equal(((await badSecretRes.json()) as { error: string }).error, "invalid_client");
+
+      const badGrantRes = await fetch(`${origin}/oauth/token`, {
+        method: "POST",
+        headers: { "Content-Type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({
+          grant_type: "password",
+          client_id: "client-b",
+          client_secret: "secret-b",
+        }),
+      });
+      assert.equal(badGrantRes.status, 400);
+      assert.equal(((await badGrantRes.json()) as { error: string }).error, "unsupported_grant_type");
+
+      const badScopeRes = await fetch(`${origin}/oauth/token`, {
+        method: "POST",
+        headers: { "Content-Type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({
+          grant_type: "client_credentials",
+          client_id: "client-a",
+          client_secret: "secret-a",
+          scope: "admin:all",
+        }),
+      });
+      assert.equal(badScopeRes.status, 400);
+      assert.equal(((await badScopeRes.json()) as { error: string }).error, "invalid_scope");
+
+      const postTokenRes = await fetch(`${origin}/oauth/token`, {
+        method: "POST",
+        headers: { "Content-Type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({
+          grant_type: "client_credentials",
+          client_id: "client-b",
+          client_secret: "secret-b",
+        }),
+      });
+      assert.equal(postTokenRes.status, 200);
+      const clientBToken = ((await postTokenRes.json()) as { access_token: string }).access_token;
+      assert.ok(clientBToken);
+
+      // Oversized form-encoded token request returns clean 413 JSON instead of ECONNRESET
+      const oversizedBody = `grant_type=client_credentials&client_id=client-b&client_secret=${"x".repeat(72 * 1024)}`;
+      const oversizedRes = await fetch(`${origin}/oauth/token`, {
+        method: "POST",
+        headers: { "Content-Type": "application/x-www-form-urlencoded" },
+        body: oversizedBody,
+      });
+      assert.equal(oversizedRes.status, 413);
+      const oversizedJson = (await oversizedRes.json()) as { error: string; error_description: string };
+      assert.equal(oversizedJson.error, "invalid_request");
+      assert.match(oversizedJson.error_description, /too large/i);
+
+      // Parsed JSON array on /oauth/token must return 400 OAuth JSON immediately (never hang)
+      const arrayJsonRes = await fetch(`${origin}/oauth/token`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: "[]",
+      });
+      assert.equal(arrayJsonRes.status, 400);
+      assert.equal(((await arrayJsonRes.json()) as { error: string }).error, "invalid_request");
+
+      // Non-object/non-array JSON primitives rejected by express.json() strict mode return 400 (never hang)
+      for (const badJsonBody of ["null", '"hello"', "123"]) {
+        const badJsonRes = await fetch(`${origin}/oauth/token`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: badJsonBody,
+        });
+        assert.equal(badJsonRes.status, 400);
+      }
+
+      // 5. Real MCP SDK ClientCredentialsProvider end-to-end
+      const oauthProvider = new ClientCredentialsProvider({
+        clientId: "client-a",
+        clientSecret: "secret-a",
+        expectedIssuer: origin,
+      });
+      const oauthClient = new Client({ name: "oauth-test-client", version: "1.0.0" });
+      const oauthTransport = new StreamableHTTPClientTransport(new URL(server.url), {
+        authProvider: oauthProvider,
+      });
+      await oauthClient.connect(oauthTransport);
+      try {
+        const writeRes = await oauthClient.callTool({
+          name: "write",
+          arguments: { path: "oauth-hello.txt", content: "via-oauth" },
+        });
+        assert.match(getFirstText(writeRes as { content: Array<{ type: string; text?: string }> }), /Successfully wrote/);
+        assert.equal(readFileSync(path.join(workspace, "oauth-hello.txt"), "utf-8"), "via-oauth");
+
+        // 5a. Stateful session binding: client-b cannot hijack client-a's session
+        const sessionId = oauthTransport.sessionId;
+        assert.ok(sessionId);
+        const hijackRes = await fetch(server.url, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Accept: "application/json, text/event-stream",
+            Authorization: `Bearer ${clientBToken}`,
+            "mcp-session-id": sessionId,
+          },
+          body: JSON.stringify({ jsonrpc: "2.0", id: 99, method: "tools/list", params: {} }),
+        });
+        assert.equal(hijackRes.status, 403);
+      } finally {
+        await oauthClient.close();
+      }
+
+      // 6. Coexisting static Bearer token client
+      const bearerClient = new Client({ name: "bearer-test-client", version: "1.0.0" });
+      const bearerTransport = new StreamableHTTPClientTransport(new URL(server.url), {
+        requestInit: { headers: { Authorization: "Bearer static-bearer-token" } },
+      });
+      await bearerClient.connect(bearerTransport);
+      try {
+        const readRes = await bearerClient.callTool({ name: "read", arguments: { path: "oauth-hello.txt" } });
+        assert.match(getFirstText(readRes as { content: Array<{ type: string; text?: string }> }), /via-oauth/);
+      } finally {
+        await bearerClient.close();
+      }
+
+      // 7. Coexisting API Key client
+      const apiKeyClient = new Client({ name: "apikey-test-client", version: "1.0.0" });
+      const apiKeyTransport = new StreamableHTTPClientTransport(new URL(server.url), {
+        requestInit: { headers: { "x-api-key": "static-api-key" } },
+      });
+      await apiKeyClient.connect(apiKeyTransport);
+      try {
+        const tools = await apiKeyClient.listTools();
+        assert.ok(tools.tools.some((t) => t.name === "read"));
+      } finally {
+        await apiKeyClient.close();
+      }
+
+      // 8. Coexisting Basic Auth client
+      const basicHeader = `Basic ${Buffer.from("basic-user:basic-password").toString("base64")}`;
+      const basicClient = new Client({ name: "basic-test-client", version: "1.0.0" });
+      const basicTransport = new StreamableHTTPClientTransport(new URL(server.url), {
+        requestInit: { headers: { Authorization: basicHeader } },
+      });
+      await basicClient.connect(basicTransport);
+      try {
+        const tools = await basicClient.listTools();
+        assert.ok(tools.tools.some((t) => t.name === "ls"));
+      } finally {
+        await basicClient.close();
+      }
+
+      // 9. Forged / expired / wrong credentials return 401
+      const nowSec = Math.floor(Date.now() / 1000);
+      const makeJwt = (hdr: object, payload: object, key: string) => {
+        const h = Buffer.from(JSON.stringify(hdr)).toString("base64url");
+        const p = Buffer.from(JSON.stringify(payload)).toString("base64url");
+        const sig = createHmac("sha256", key).update(`${h}.${p}`).digest("base64url");
+        return `${h}.${p}.${sig}`;
+      };
+      const expiredJwt = makeJwt(
+        { alg: "HS256", typ: "JWT" },
+        { iss: origin, sub: "client-a", aud: server.url, client_id: "client-a", exp: nowSec - 10 },
+        signingSecret,
+      );
+      const wrongSigJwt = makeJwt(
+        { alg: "HS256", typ: "JWT" },
+        { iss: origin, sub: "client-a", aud: server.url, client_id: "client-a", exp: nowSec + 60 },
+        "wrong-signing-secret",
+      );
+      const algNoneJwt = `${Buffer.from('{"alg":"none","typ":"JWT"}').toString("base64url")}.${Buffer.from(
+        JSON.stringify({ iss: origin, sub: "client-a", aud: server.url, client_id: "client-a", exp: nowSec + 60 }),
+      ).toString("base64url")}.fake`;
+      const wrongOriginJwt = makeJwt(
+        { alg: "HS256", typ: "JWT" },
+        { iss: "http://127.0.0.1:9999", sub: "client-a", aud: "http://127.0.0.1:9999/mcp", client_id: "client-a", exp: nowSec + 60 },
+        signingSecret,
+      );
+      const missingAudJwt = makeJwt(
+        { alg: "HS256", typ: "JWT" },
+        { iss: origin, sub: "client-a", client_id: "client-a", exp: nowSec + 60 },
+        signingSecret,
+      );
+
+      const badHeaders: Array<Record<string, string>> = [
+        { Authorization: `Bearer ${expiredJwt}` },
+        { Authorization: `Bearer ${wrongSigJwt}` },
+        { Authorization: `Bearer ${algNoneJwt}` },
+        { Authorization: `Bearer ${wrongOriginJwt}` },
+        { Authorization: `Bearer ${missingAudJwt}` },
+        { Authorization: "Bearer wrong-bearer" },
+        { "X-API-Key": "wrong-api-key" },
+        { Authorization: `Basic ${Buffer.from("basic-user:wrong").toString("base64")}` },
+      ];
+      for (const badHeader of badHeaders) {
+        const res = await fetch(server.url, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", ...badHeader },
+          body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: {} }),
+        });
+        assert.equal(res.status, 401);
+      }
+    } finally {
+      await server.close();
+      await runtime.dispose();
+    }
+
+    // 10. Stateless HTTP + protectHealth: true + CLI env config show redaction & real CLI --http OAuth
+    const statelessRuntime = new PiToolRuntime(baseCfg);
+    await statelessRuntime.initialize();
+    const statelessProtected = await startHttpServer(statelessRuntime, {
+      host: "127.0.0.1",
+      port: 0,
+      path: "/mcp",
+      stateless: true,
+      auth: {
+        protectHealth: true,
+        oauth: {
+          enabled: true,
+          tokenEndpointPath: "/oauth/token",
+          tokenTtlSeconds: 60,
+          signingSecret,
+          clients: [{ clientId: "stateless-client", clientSecret: "stateless-secret" }],
+        },
+        bearerTokens: [],
+        basic: [],
+      },
+    });
+    try {
+      const healthBlocked = await fetch(`${new URL(statelessProtected.url).origin}/health`);
+      assert.equal(healthBlocked.status, 401);
+
+      const slProvider = new ClientCredentialsProvider({
+        clientId: "stateless-client",
+        clientSecret: "stateless-secret",
+        expectedIssuer: new URL(statelessProtected.url).origin,
+      });
+      const slClient = new Client({ name: "stateless-oauth-client", version: "1.0.0" });
+      await slClient.connect(new StreamableHTTPClientTransport(new URL(statelessProtected.url), { authProvider: slProvider }));
+      try {
+        const tools = await slClient.listTools();
+        assert.ok(tools.tools.some((t) => t.name === "read"));
+      } finally {
+        await slClient.close();
+      }
+    } finally {
+      await statelessProtected.close();
+      await statelessRuntime.dispose();
+    }
+
+    // 10b. Path-prefixed publicUrl serves path-aware well-known discovery and token endpoints
+    const prefixPort = await getFreePort();
+    const prefixRuntime = new PiToolRuntime(baseCfg);
+    await prefixRuntime.initialize();
+    const prefixServer = await startHttpServer(prefixRuntime, {
+      host: "127.0.0.1",
+      port: prefixPort,
+      path: "/mcp",
+      stateless: true,
+      auth: {
+        publicUrl: `http://127.0.0.1:${prefixPort}/prefix/`,
+        protectHealth: false,
+        oauth: {
+          enabled: true,
+          tokenEndpointPath: "/oauth/token",
+          tokenTtlSeconds: 60,
+          signingSecret,
+          clients: [{ clientId: "prefix-client", clientSecret: "prefix-secret" }],
+        },
+        bearerTokens: [],
+        basic: [],
+      },
+    });
+    try {
+      const prefixOrigin = `http://127.0.0.1:${prefixPort}`;
+      const unauthPrefixRes = await fetch(`${prefixOrigin}/mcp`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: {} }),
+      });
+      assert.equal(unauthPrefixRes.status, 401);
+      const prefixWwwAuth = unauthPrefixRes.headers.get("www-authenticate") ?? "";
+      assert.match(
+        prefixWwwAuth,
+        new RegExp(`resource_metadata="${prefixOrigin}/\\.well-known/oauth-protected-resource/prefix/mcp"`),
+      );
+
+      const prefixPrmRes = await fetch(`${prefixOrigin}/.well-known/oauth-protected-resource/prefix/mcp`);
+      assert.equal(prefixPrmRes.status, 200);
+      const prefixPrmJson = (await prefixPrmRes.json()) as { resource: string; authorization_servers: string[] };
+      assert.equal(prefixPrmJson.resource, `${prefixOrigin}/prefix/mcp`);
+      assert.deepEqual(prefixPrmJson.authorization_servers, [`${prefixOrigin}/prefix`]);
+
+      const prefixAsRes = await fetch(`${prefixOrigin}/.well-known/oauth-authorization-server/prefix`);
+      assert.equal(prefixAsRes.status, 200);
+      const prefixAsJson = (await prefixAsRes.json()) as { issuer: string; token_endpoint: string };
+      assert.equal(prefixAsJson.issuer, `${prefixOrigin}/prefix`);
+      assert.equal(prefixAsJson.token_endpoint, `${prefixOrigin}/prefix/oauth/token`);
+
+      const prefixTokenRes = await fetch(`${prefixOrigin}/prefix/oauth/token`, {
+        method: "POST",
+        headers: { "Content-Type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({
+          grant_type: "client_credentials",
+          client_id: "prefix-client",
+          client_secret: "prefix-secret",
+          resource: `${prefixOrigin}/prefix/mcp`,
+        }),
+      });
+      assert.equal(prefixTokenRes.status, 200);
+      const prefixAccessToken = ((await prefixTokenRes.json()) as { access_token: string }).access_token;
+
+      const prefixClient = new Client({ name: "prefix-oauth-client", version: "1.0.0" });
+      await prefixClient.connect(
+        new StreamableHTTPClientTransport(new URL(prefixServer.url), {
+          requestInit: { headers: { Authorization: `Bearer ${prefixAccessToken}` } },
+        }),
+      );
+      try {
+        const tools = await prefixClient.listTools();
+        assert.ok(tools.tools.some((t) => t.name === "read"));
+      } finally {
+        await prefixClient.close();
+      }
+    } finally {
+      await prefixServer.close();
+      await prefixRuntime.dispose();
+    }
+
+    // 10c. startHttpServer directly validates tokenEndpointPath route conflicts
+    const conflictRuntime = new PiToolRuntime(baseCfg);
+    await conflictRuntime.initialize();
+    try {
+      await assert.rejects(
+        () =>
+          startHttpServer(conflictRuntime, {
+            host: "127.0.0.1",
+            port: 0,
+            path: "/mcp",
+            stateless: true,
+            auth: {
+              protectHealth: false,
+              oauth: {
+                enabled: true,
+                tokenEndpointPath: "/MCP/",
+                tokenTtlSeconds: 60,
+                signingSecret,
+                clients: [{ clientId: "c1", clientSecret: "s1" }],
+              },
+              bearerTokens: [],
+              basic: [],
+            },
+          }),
+        /tokenEndpointPath.*conflicts/,
+      );
+      await assert.rejects(
+        () =>
+          startHttpServer(conflictRuntime, {
+            host: "127.0.0.1",
+            port: 0,
+            path: "/mcp",
+            stateless: true,
+            auth: {
+              protectHealth: false,
+              oauth: {
+                enabled: true,
+                tokenEndpointPath: "/:wild",
+                tokenTtlSeconds: 60,
+                signingSecret,
+                clients: [{ clientId: "c1", clientSecret: "s1" }],
+              },
+              bearerTokens: [],
+              basic: [],
+            },
+          }),
+        /literal URL path/,
+      );
+      await assert.rejects(
+        () =>
+          startHttpServer(conflictRuntime, {
+            host: "127.0.0.1",
+            port: 0,
+            path: "/mcp",
+            stateless: true,
+            auth: {
+              protectHealth: false,
+              oauth: {
+                enabled: true,
+                tokenEndpointPath: "/oauth/token",
+                tokenTtlSeconds: 60,
+                signingSecret: "short",
+                clients: [{ clientId: "c1", clientSecret: "s1" }],
+              },
+              bearerTokens: [],
+              basic: [],
+            },
+          }),
+        /32 bytes/,
+      );
+    } finally {
+      await conflictRuntime.dispose();
+    }
+
+    // 11. CLI config show redacts secrets and CLI --http reads env OAuth credentials
+    const cliPath = path.join(PROJECT_ROOT, "dist", "cli.js");
+    const envWithAuth = {
+      ...process.env,
+      PI_MCP_OAUTH_CLIENT_ID: "cli-oauth-id",
+      PI_MCP_OAUTH_CLIENT_SECRET: "cli-oauth-secret-value",
+      PI_MCP_OAUTH_SIGNING_SECRET: "cli-signing-secret-value-at-least-32-bytes",
+      PI_MCP_BEARER_TOKEN: "cli-bearer-secret-value",
+      PI_MCP_API_KEY: "cli-api-key-secret-value",
+    };
+    const showOut = await execFileAsync(process.execPath, [cliPath, "config", "show"], { env: envWithAuth });
+    assert.equal(showOut.stdout.includes("cli-oauth-secret-value"), false);
+    assert.equal(showOut.stdout.includes("cli-signing-secret-value"), false);
+    assert.equal(showOut.stdout.includes("cli-bearer-secret-value"), false);
+    assert.equal(showOut.stdout.includes("cli-api-key-secret-value"), false);
+    assert.match(showOut.stdout, /\*\*\*REDACTED\*\*\*/);
+
+    const cliPort = await getFreePort();
+    const child = spawn(
+      process.execPath,
+      [cliPath, "--http", "--host", "127.0.0.1", "--port", String(cliPort), "--cwd", workspace, "--plugins-dir", pluginsDir],
+      { stdio: ["ignore", "pipe", "pipe"], env: envWithAuth },
+    );
+    let cliStderr = "";
+    child.stderr?.on("data", (chunk) => {
+      cliStderr += chunk.toString();
+    });
+    try {
+      const origin = `http://127.0.0.1:${cliPort}`;
+      let ready = false;
+      for (let i = 0; i < 40; i++) {
+        if (child.exitCode !== null) {
+          throw new Error(`CLI HTTP auth server exited early (${child.exitCode}): ${cliStderr}`);
+        }
+        try {
+          const res = await fetch(`${origin}/health`);
+          if (res.ok) {
+            ready = true;
+            break;
+          }
+        } catch {
+          // retry
+        }
+        await new Promise((r) => setTimeout(r, 100));
+      }
+      assert.equal(ready, true, `CLI HTTP auth server failed to start: ${cliStderr}`);
+      assert.match(cliStderr, /auth=oauth,bearer,api-key/);
+
+      const cliOauthClient = new Client({ name: "cli-oauth-client", version: "1.0.0" });
+      await cliOauthClient.connect(
+        new StreamableHTTPClientTransport(new URL(`${origin}/mcp`), {
+          authProvider: new ClientCredentialsProvider({
+            clientId: "cli-oauth-id",
+            clientSecret: "cli-oauth-secret-value",
+            expectedIssuer: origin,
+          }),
+        }),
+      );
+      try {
+        const res = await cliOauthClient.callTool({ name: "read", arguments: { path: "oauth-hello.txt" } });
+        assert.match(getFirstText(res as { content: Array<{ type: string; text?: string }> }), /via-oauth/);
+      } finally {
+        await cliOauthClient.close();
+      }
+    } finally {
+      child.kill("SIGTERM");
+      await new Promise<void>((resolve) => {
+        const timer = setTimeout(() => {
+          child.kill("SIGKILL");
+          resolve();
+        }, 3000);
+        child.once("exit", () => {
+          clearTimeout(timer);
+          resolve();
+        });
+      });
+    }
   });
 });

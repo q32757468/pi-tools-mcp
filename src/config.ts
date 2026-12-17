@@ -106,6 +106,57 @@ export interface PluginsConfig {
   additionalExtensionPaths: string[];
 }
 
+export interface OAuthClientConfig {
+  /** OAuth 2.0 confidential client ID. */
+  clientId: string;
+  /** OAuth 2.0 client secret (supports ${ENV_VAR} placeholder). */
+  clientSecret: string;
+  /** Optional allowed scopes for this client. */
+  scopes?: string[];
+}
+
+export interface HttpOAuthConfig {
+  /** Enable built-in OAuth 2.0 client_credentials token issuance and bearer verification. */
+  enabled: boolean;
+  /** OAuth token endpoint path. Default: /oauth/token */
+  tokenEndpointPath: string;
+  /** Issued access token lifetime in seconds. Default: 3600 */
+  tokenTtlSeconds: number;
+  /** HMAC-SHA256 signing secret for issued JWT access tokens (random per-process secret if omitted). */
+  signingSecret?: string;
+  /** Configured OAuth 2.0 clients allowed to exchange client_id + client_secret for tokens. */
+  clients: OAuthClientConfig[];
+}
+
+export interface HttpApiKeyConfig {
+  /** Request header name containing the API key (case-insensitive). Default: x-api-key */
+  header: string;
+  /** Accepted static API keys (supports ${ENV_VAR} placeholders). */
+  keys: string[];
+}
+
+export interface HttpBasicAuthUser {
+  /** HTTP Basic authentication username (must not contain ':'). */
+  username: string;
+  /** HTTP Basic authentication password (supports ${ENV_VAR} placeholder). */
+  password: string;
+}
+
+export interface HttpAuthConfig {
+  /** Optional canonical public base URL (e.g. https://mcp.example.com) used in OAuth metadata & WWW-Authenticate. */
+  publicUrl?: string;
+  /** Require authentication on GET /health as well. Default: false (unauthenticated /health omits tool names). */
+  protectHealth: boolean;
+  /** Built-in OAuth 2.0 client_credentials configuration. */
+  oauth: HttpOAuthConfig;
+  /** Static Bearer tokens accepted in Authorization: Bearer <token>. */
+  bearerTokens: string[];
+  /** Static API key header authentication configuration. */
+  apiKeys?: HttpApiKeyConfig;
+  /** HTTP Basic authentication users. */
+  basic: HttpBasicAuthUser[];
+}
+
 export interface HttpServerConfig {
   /** Hostname to bind when running with --http. Default: 127.0.0.1 */
   host: string;
@@ -117,7 +168,20 @@ export interface HttpServerConfig {
   stateless: boolean;
   /** Optional allowed Host headers for DNS rebinding protection when binding non-localhost interfaces. */
   allowedHosts?: string[];
+  /** Optional HTTP authentication settings supporting OAuth client_credentials, Bearer, API Key, and Basic auth. */
+  auth?: HttpAuthConfig;
 }
+
+export type PartialHttpAuthConfig = {
+  publicUrl?: string;
+  protectHealth?: boolean;
+  oauth?: Partial<Omit<HttpOAuthConfig, "clients">> & {
+    clients?: Array<Partial<OAuthClientConfig>>;
+  };
+  bearerTokens?: string[];
+  apiKeys?: Partial<HttpApiKeyConfig>;
+  basic?: Array<Partial<HttpBasicAuthUser>>;
+};
 
 export interface PiMcpConfig {
   /** Working directory for built-in tools and extension ctx.cwd. */
@@ -146,7 +210,9 @@ export type PartialPiMcpConfig = {
   bash?: Partial<BashToolConfig>;
   outputLimits?: Partial<OutputLimitsConfig>;
   plugins?: Partial<PluginsConfig>;
-  http?: Partial<HttpServerConfig>;
+  http?: Partial<Omit<HttpServerConfig, "auth">> & {
+    auth?: PartialHttpAuthConfig;
+  };
 };
 
 export interface LoadConfigOptions {
@@ -237,6 +303,475 @@ export function resolveMaybeRelative(targetPath: string, baseDir: string): strin
     return path.resolve(homedir(), targetPath.slice(2));
   }
   return path.isAbsolute(targetPath) ? path.resolve(targetPath) : path.resolve(baseDir, targetPath);
+}
+
+/** RFC 9110 HTTP header field-name token syntax. */
+export const HTTP_HEADER_NAME_REGEX = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
+
+/** Safe literal URL path characters (rejects Express route syntax like :param, *, ?, {}, (), +). */
+export const SAFE_LITERAL_URL_PATH_REGEX = /^\/[A-Za-z0-9._~/-]*$/;
+
+/** Minimum HS256 JWT signing key length in bytes (RFC 7518 Section 3.2). */
+export const MIN_HMAC_SIGNING_SECRET_BYTES = 32;
+
+export function isSafeLiteralUrlPath(routePath: string): boolean {
+  if (!SAFE_LITERAL_URL_PATH_REGEX.test(routePath)) {
+    return false;
+  }
+  if (routePath.includes("//")) {
+    return false;
+  }
+  const segments = routePath.split("/");
+  return !segments.includes("..") && !segments.includes(".");
+}
+
+function extractPlaceholderName(value: unknown): string | undefined {
+  if (typeof value !== "string") return undefined;
+  const match = /^\$\{([A-Za-z_][A-Za-z0-9_]*)\}$/.exec(value.trim());
+  return match?.[1];
+}
+
+function isEnvPlaceholder(value: string): boolean {
+  return extractPlaceholderName(value) !== undefined;
+}
+
+function resolveSecretString(rawValue: string, fieldPath: string, consumedPlaceholders?: Set<string>): string {
+  const match = /^\$\{([A-Za-z_][A-Za-z0-9_]*)\}$/.exec(rawValue.trim());
+  if (!match) {
+    return rawValue;
+  }
+  const envName = match[1];
+  consumedPlaceholders?.add(envName);
+  const resolved = process.env[envName];
+  if (typeof resolved !== "string" || resolved.length === 0) {
+    throw new Error(`Environment variable ${envName} referenced by ${fieldPath} is not set`);
+  }
+  return resolved;
+}
+
+function normalizeEndpointPath(raw: unknown, fallback: string): string {
+  const candidate = typeof raw === "string" && raw.trim().length > 0 ? raw.trim() : fallback;
+  return candidate.startsWith("/") ? candidate : `/${candidate}`;
+}
+
+function normalizeExpressRouteForCompare(routePath: string): string {
+  const withSlash = routePath.startsWith("/") ? routePath : `/${routePath}`;
+  const stripped = withSlash.replace(/\/+$/, "");
+  return (stripped || "/").toLowerCase();
+}
+
+export function isConflictingOAuthTokenRoute(tokenEndpointPath: string, mcpPath: string, publicUrl?: string): boolean {
+  const normalizedMcp = normalizeExpressRouteForCompare(mcpPath);
+  const candidates = [tokenEndpointPath];
+  if (publicUrl) {
+    try {
+      const prefix = new URL(publicUrl).pathname.replace(/\/+$/, "");
+      if (prefix) {
+        candidates.push(`${prefix}${tokenEndpointPath}`);
+      }
+    } catch {
+      // Invalid publicUrl is reported separately.
+    }
+  }
+
+  for (const candidate of candidates) {
+    const normalized = normalizeExpressRouteForCompare(candidate);
+    if (
+      normalized === normalizedMcp ||
+      normalized === "/health" ||
+      normalized === "/oauth/authorize" ||
+      normalized === "/.well-known" ||
+      normalized.startsWith("/.well-known/")
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function normalizeHttpPublicUrl(raw: string, fieldPath: string): string {
+  let parsed: URL;
+  try {
+    parsed = new URL(raw.trim());
+  } catch {
+    throw new Error(`Invalid URL for ${fieldPath}: ${raw}`);
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    throw new Error(`Invalid URL protocol for ${fieldPath}: expected http: or https:, got ${parsed.protocol}`);
+  }
+  if (parsed.search || parsed.hash) {
+    throw new Error(`Invalid URL for ${fieldPath}: query strings and fragments are not allowed`);
+  }
+  const cleanPath = parsed.pathname === "/" ? "" : parsed.pathname.replace(/\/+$/, "");
+  if (cleanPath && !isSafeLiteralUrlPath(cleanPath)) {
+    throw new Error(`Invalid URL path for ${fieldPath}: "${cleanPath}" must be a literal URL path`);
+  }
+  return `${parsed.origin}${cleanPath}`;
+}
+
+function parseScopes(raw: unknown): string[] | undefined {
+  if (Array.isArray(raw)) {
+    const cleaned = raw
+      .filter((item): item is string => typeof item === "string" && item.trim().length > 0)
+      .map((item) => item.trim());
+    return cleaned.length > 0 ? Array.from(new Set(cleaned)) : undefined;
+  }
+  if (typeof raw === "string" && raw.trim().length > 0) {
+    const cleaned = raw
+      .split(/[\s,]+/)
+      .map((part) => part.trim())
+      .filter(Boolean);
+    return cleaned.length > 0 ? Array.from(new Set(cleaned)) : undefined;
+  }
+  return undefined;
+}
+
+function resolveHttpAuthConfig(
+  rawAuthInput: unknown,
+  rawHttp: Record<string, unknown>,
+  mcpPath: string,
+): HttpAuthConfig | undefined {
+  const envPublicUrl = [process.env.PI_MCP_HTTP_PUBLIC_URL, process.env.PI_MCP_OAUTH_PUBLIC_URL].find(
+    (value) => typeof value === "string" && value.trim().length > 0,
+  );
+  const rawEnvOAuthClientId = process.env.PI_MCP_OAUTH_CLIENT_ID;
+  const rawEnvOAuthClientSecret = process.env.PI_MCP_OAUTH_CLIENT_SECRET;
+  const hasRawEnvClientId = rawEnvOAuthClientId !== undefined && rawEnvOAuthClientId.length > 0;
+  const hasRawEnvClientSecret = rawEnvOAuthClientSecret !== undefined && rawEnvOAuthClientSecret.length > 0;
+  const envOAuthClientId = rawEnvOAuthClientId?.trim();
+  if (hasRawEnvClientId && (!envOAuthClientId || envOAuthClientId.length === 0)) {
+    throw new Error("Invalid PI_MCP_OAUTH_CLIENT_ID: must be a non-empty string");
+  }
+  const envOAuthClientSecret = rawEnvOAuthClientSecret;
+  const envOAuthScopes = process.env.PI_MCP_OAUTH_SCOPES;
+  const envOAuthSigningSecret = process.env.PI_MCP_OAUTH_SIGNING_SECRET;
+  const envBearerToken = process.env.PI_MCP_BEARER_TOKEN;
+  const envApiKey = process.env.PI_MCP_API_KEY;
+  const envApiKeyHeader = process.env.PI_MCP_API_KEY_HEADER;
+  const rawEnvBasicUser = process.env.PI_MCP_BASIC_USERNAME;
+  const rawEnvBasicPass = process.env.PI_MCP_BASIC_PASSWORD;
+  const hasRawEnvBasicUser = rawEnvBasicUser !== undefined && rawEnvBasicUser.length > 0;
+  const hasRawEnvBasicPass = rawEnvBasicPass !== undefined && rawEnvBasicPass.length > 0;
+  const envBasicUser = rawEnvBasicUser?.trim();
+  if (hasRawEnvBasicUser && (!envBasicUser || envBasicUser.length === 0)) {
+    throw new Error('Invalid PI_MCP_BASIC_USERNAME: must be non-empty and must not contain ":"');
+  }
+  const envBasicPass = rawEnvBasicPass;
+
+  const hasEnvAuth = Boolean(
+    envPublicUrl ||
+      hasRawEnvClientId ||
+      hasRawEnvClientSecret ||
+      envOAuthSigningSecret ||
+      envBearerToken ||
+      envApiKey ||
+      envApiKeyHeader ||
+      hasRawEnvBasicUser ||
+      hasRawEnvBasicPass,
+  );
+
+  if (rawAuthInput === undefined && !hasEnvAuth) {
+    return undefined;
+  }
+
+  if (rawAuthInput !== undefined) {
+    const authErrors: string[] = [];
+    validateHttpAuthObject(rawAuthInput, { ...rawHttp, path: mcpPath }, authErrors, []);
+    if (authErrors.length > 0) {
+      throw new Error(`Invalid http.auth configuration:\n- ${authErrors.join("\n- ")}`);
+    }
+  }
+
+  const rawAuth = isPlainObject(rawAuthInput) ? (rawAuthInput as PartialHttpAuthConfig) : undefined;
+  const consumedPlaceholders = new Set<string>();
+
+  const rawOauth = rawAuth?.oauth ?? {};
+  const hasRawClients =
+    Array.isArray(rawOauth.clients) &&
+    rawOauth.clients.some(
+      (entry) =>
+        Boolean(entry) &&
+        typeof entry.clientId === "string" &&
+        entry.clientId.trim().length > 0 &&
+        typeof entry.clientSecret === "string" &&
+        entry.clientSecret.length > 0,
+    );
+  const hasEnvOAuthClient = Boolean(envOAuthClientId && hasRawEnvClientSecret);
+  const oauthEnabled =
+    typeof rawOauth.enabled === "boolean" ? rawOauth.enabled : hasRawClients || hasEnvOAuthClient;
+
+  const clients: OAuthClientConfig[] = [];
+  const seenClientIds = new Set<string>();
+
+  if (oauthEnabled) {
+    if (Array.isArray(rawOauth.clients)) {
+      for (let i = 0; i < rawOauth.clients.length; i++) {
+        const entry = rawOauth.clients[i];
+        if (!entry || typeof entry.clientId !== "string" || typeof entry.clientSecret !== "string") {
+          continue;
+        }
+        const clientId = entry.clientId.trim();
+        const clientSecret = resolveSecretString(
+          entry.clientSecret,
+          `http.auth.oauth.clients[${i}].clientSecret`,
+          consumedPlaceholders,
+        );
+        if (!clientId || !clientSecret) continue;
+        if (seenClientIds.has(clientId)) {
+          throw new Error(`Duplicate OAuth clientId in http.auth.oauth.clients: ${clientId}`);
+        }
+        seenClientIds.add(clientId);
+        clients.push({
+          clientId,
+          clientSecret,
+          scopes: parseScopes(entry.scopes),
+        });
+      }
+    }
+
+    if (
+      (hasRawEnvClientId && !hasRawEnvClientSecret) ||
+      (!hasRawEnvClientId && hasRawEnvClientSecret && !consumedPlaceholders.has("PI_MCP_OAUTH_CLIENT_SECRET"))
+    ) {
+      throw new Error("Both PI_MCP_OAUTH_CLIENT_ID and PI_MCP_OAUTH_CLIENT_SECRET must be set together");
+    }
+
+    if (envOAuthClientId && envOAuthClientSecret) {
+      const existingIdx = clients.findIndex((c) => c.clientId === envOAuthClientId);
+      const existingScopes = existingIdx >= 0 ? clients[existingIdx].scopes : undefined;
+      const envClient: OAuthClientConfig = {
+        clientId: envOAuthClientId,
+        clientSecret: envOAuthClientSecret,
+        scopes: parseScopes(envOAuthScopes) ?? existingScopes,
+      };
+      if (existingIdx >= 0) {
+        clients[existingIdx] = envClient;
+      } else {
+        clients.push(envClient);
+      }
+    }
+  } else if (
+    (hasRawEnvClientId && !hasRawEnvClientSecret) ||
+    (!hasRawEnvClientId && hasRawEnvClientSecret)
+  ) {
+    throw new Error("Both PI_MCP_OAUTH_CLIENT_ID and PI_MCP_OAUTH_CLIENT_SECRET must be set together");
+  }
+
+  const rawPublicUrl =
+    envPublicUrl && envPublicUrl.trim().length > 0
+      ? envPublicUrl
+      : typeof rawAuth?.publicUrl === "string" && rawAuth.publicUrl.trim().length > 0
+        ? rawAuth.publicUrl
+        : undefined;
+  const resolvedPublicUrl = rawPublicUrl ? normalizeHttpPublicUrl(rawPublicUrl, "http.auth.publicUrl") : undefined;
+
+  const tokenEndpointPath = normalizeEndpointPath(rawOauth.tokenEndpointPath, "/oauth/token");
+  if (oauthEnabled) {
+    if (!isSafeLiteralUrlPath(tokenEndpointPath)) {
+      throw new Error(
+        `Invalid http.auth.oauth.tokenEndpointPath: "${tokenEndpointPath}" must be a literal URL path`,
+      );
+    }
+    if (isConflictingOAuthTokenRoute(tokenEndpointPath, mcpPath, resolvedPublicUrl)) {
+      throw new Error(
+        `Invalid http.auth.oauth.tokenEndpointPath: "${tokenEndpointPath}" conflicts with reserved server routes`,
+      );
+    }
+  }
+
+  const signingSecretSource = !oauthEnabled
+    ? undefined
+    : envOAuthSigningSecret && envOAuthSigningSecret.length > 0
+      ? envOAuthSigningSecret
+      : typeof rawOauth.signingSecret === "string" && rawOauth.signingSecret.trim().length > 0
+        ? resolveSecretString(rawOauth.signingSecret, "http.auth.oauth.signingSecret", consumedPlaceholders)
+        : undefined;
+  if (
+    oauthEnabled &&
+    signingSecretSource !== undefined &&
+    Buffer.byteLength(signingSecretSource, "utf8") < MIN_HMAC_SIGNING_SECRET_BYTES
+  ) {
+    throw new Error(
+      `Invalid OAuth signingSecret: must be at least ${MIN_HMAC_SIGNING_SECRET_BYTES} bytes (256 bits) for HS256`,
+    );
+  }
+
+  const bearerSet = new Set<string>();
+  if (Array.isArray(rawAuth?.bearerTokens)) {
+    for (let i = 0; i < rawAuth.bearerTokens.length; i++) {
+      const rawToken = rawAuth.bearerTokens[i];
+      if (typeof rawToken === "string" && rawToken.trim().length > 0) {
+        const resolved = resolveSecretString(rawToken, `http.auth.bearerTokens[${i}]`, consumedPlaceholders).trim();
+        if (!resolved) {
+          throw new Error(`Invalid http.auth.bearerTokens[${i}]: must not be empty`);
+        }
+        bearerSet.add(resolved);
+      }
+    }
+  }
+  if (envBearerToken !== undefined && envBearerToken.length > 0) {
+    const trimmedBearer = envBearerToken.trim();
+    if (!trimmedBearer) {
+      throw new Error("Invalid PI_MCP_BEARER_TOKEN: must not be whitespace-only");
+    }
+    bearerSet.add(trimmedBearer);
+  }
+
+  const apiKeySet = new Set<string>();
+  if (Array.isArray(rawAuth?.apiKeys?.keys)) {
+    for (let i = 0; i < rawAuth.apiKeys.keys.length; i++) {
+      const rawKey = rawAuth.apiKeys.keys[i];
+      if (typeof rawKey === "string" && rawKey.trim().length > 0) {
+        const resolved = resolveSecretString(rawKey, `http.auth.apiKeys.keys[${i}]`, consumedPlaceholders).trim();
+        if (!resolved) {
+          throw new Error(`Invalid http.auth.apiKeys.keys[${i}]: must not be empty`);
+        }
+        apiKeySet.add(resolved);
+      }
+    }
+  }
+  if (envApiKey !== undefined && envApiKey.length > 0) {
+    const trimmedKey = envApiKey.trim();
+    if (!trimmedKey) {
+      throw new Error("Invalid PI_MCP_API_KEY: must not be whitespace-only");
+    }
+    apiKeySet.add(trimmedKey);
+  }
+
+  const apiKeyHeader = (
+    envApiKeyHeader?.trim() ||
+    (typeof rawAuth?.apiKeys?.header === "string" && rawAuth.apiKeys.header.trim()) ||
+    "x-api-key"
+  ).toLowerCase();
+  if (!HTTP_HEADER_NAME_REGEX.test(apiKeyHeader)) {
+    throw new Error(
+      `Invalid API key header name "${apiKeyHeader}": must be a valid HTTP header token (RFC 9110)`,
+    );
+  }
+
+  const basicUsers: HttpBasicAuthUser[] = [];
+  const seenUsers = new Set<string>();
+  if (Array.isArray(rawAuth?.basic)) {
+    for (let i = 0; i < rawAuth.basic.length; i++) {
+      const entry = rawAuth.basic[i];
+      if (!entry || typeof entry.username !== "string" || typeof entry.password !== "string") {
+        continue;
+      }
+      const username = entry.username.trim();
+      if (!username || username.includes(":")) {
+        throw new Error(`Invalid http.auth.basic[${i}].username: must be non-empty and must not contain ":"`);
+      }
+      if (seenUsers.has(username)) {
+        throw new Error(`Duplicate username in http.auth.basic: ${username}`);
+      }
+      seenUsers.add(username);
+      basicUsers.push({
+        username,
+        password: resolveSecretString(entry.password, `http.auth.basic[${i}].password`, consumedPlaceholders),
+      });
+    }
+  }
+  if (
+    (hasRawEnvBasicUser && !hasRawEnvBasicPass) ||
+    (!hasRawEnvBasicUser && hasRawEnvBasicPass && !consumedPlaceholders.has("PI_MCP_BASIC_PASSWORD"))
+  ) {
+    throw new Error("Both PI_MCP_BASIC_USERNAME and PI_MCP_BASIC_PASSWORD must be set together");
+  }
+  if (envBasicUser && envBasicPass) {
+    if (envBasicUser.includes(":")) {
+      throw new Error('Invalid PI_MCP_BASIC_USERNAME: must be non-empty and must not contain ":"');
+    }
+    const existingIdx = basicUsers.findIndex((u) => u.username === envBasicUser);
+    if (existingIdx >= 0) {
+      basicUsers[existingIdx] = { username: envBasicUser, password: envBasicPass };
+    } else {
+      basicUsers.push({ username: envBasicUser, password: envBasicPass });
+    }
+  }
+
+  const resolvedAuth: HttpAuthConfig = {
+    publicUrl: resolvedPublicUrl,
+    protectHealth: typeof rawAuth?.protectHealth === "boolean" ? rawAuth.protectHealth : false,
+    oauth: {
+      enabled: oauthEnabled,
+      tokenEndpointPath,
+      tokenTtlSeconds: asPositiveInt(rawOauth.tokenTtlSeconds, 3600),
+      signingSecret: signingSecretSource,
+      clients,
+    },
+    bearerTokens: Array.from(bearerSet),
+    apiKeys:
+      apiKeySet.size > 0 || rawAuth?.apiKeys !== undefined
+        ? {
+            header: apiKeyHeader,
+            keys: Array.from(apiKeySet),
+          }
+        : undefined,
+    basic: basicUsers,
+  };
+
+  if (resolvedAuth.oauth.enabled && resolvedAuth.oauth.clients.length === 0) {
+    throw new Error(
+      "http.auth.oauth is enabled but no OAuth clients are configured (set http.auth.oauth.clients or PI_MCP_OAUTH_CLIENT_ID / PI_MCP_OAUTH_CLIENT_SECRET)",
+    );
+  }
+  if (resolvedAuth.apiKeys && resolvedAuth.apiKeys.keys.length === 0) {
+    throw new Error("http.auth.apiKeys is configured but no API keys are set (set http.auth.apiKeys.keys or PI_MCP_API_KEY)");
+  }
+  if (resolvedAuth.protectHealth && summarizeHttpAuthMethods(resolvedAuth).length === 0) {
+    throw new Error("http.auth.protectHealth is true, but no authentication methods are configured");
+  }
+  if (rawOauth.enabled !== false && summarizeHttpAuthMethods(resolvedAuth).length === 0) {
+    throw new Error(
+      "http.auth is configured but no authentication methods are active; configure oauth clients, bearerTokens, apiKeys, or basic auth (or remove http.auth)",
+    );
+  }
+
+  return resolvedAuth;
+}
+
+/** Returns enabled HTTP auth strategy labels (e.g. ["oauth", "bearer", "api-key", "basic"]). */
+export function summarizeHttpAuthMethods(auth?: HttpAuthConfig): string[] {
+  if (!auth) return [];
+  const methods: string[] = [];
+  if (auth.oauth.enabled && auth.oauth.clients.length > 0) {
+    methods.push("oauth");
+  }
+  if (auth.bearerTokens.length > 0) {
+    methods.push("bearer");
+  }
+  if (auth.apiKeys && auth.apiKeys.keys.length > 0) {
+    methods.push("api-key");
+  }
+  if (auth.basic.length > 0) {
+    methods.push("basic");
+  }
+  return methods;
+}
+
+/** Returns a deep copy of PiMcpConfig with HTTP authentication secrets redacted for safe display. */
+export function redactConfigForDisplay(config: PiMcpConfig): PiMcpConfig {
+  const cloned = structuredClone(config);
+  const auth = cloned.http.auth;
+  if (!auth) {
+    return cloned;
+  }
+  if (auth.oauth.signingSecret) {
+    auth.oauth.signingSecret = "***REDACTED***";
+  }
+  auth.oauth.clients = auth.oauth.clients.map((client) => ({
+    ...client,
+    clientSecret: "***REDACTED***",
+  }));
+  auth.bearerTokens = auth.bearerTokens.map(() => "***REDACTED***");
+  if (auth.apiKeys) {
+    auth.apiKeys.keys = auth.apiKeys.keys.map(() => "***REDACTED***");
+  }
+  auth.basic = auth.basic.map((entry) => ({
+    ...entry,
+    password: "***REDACTED***",
+  }));
+  return cloned;
 }
 
 export function resolveConfigFilePath(explicitPath?: string): string | undefined {
@@ -398,6 +933,7 @@ export function loadConfig(options: LoadConfigOptions = {}): LoadedConfig {
       allowedHosts: Array.isArray(rawHttp.allowedHosts)
         ? rawHttp.allowedHosts.filter((h): h is string => typeof h === "string" && h.trim().length > 0)
         : undefined,
+      auth: resolveHttpAuthConfig(rawHttp.auth, rawHttp as Record<string, unknown>, normalizedHttpPath),
     },
   };
 
@@ -644,6 +1180,122 @@ export const CONFIG_JSON_SCHEMA = {
           items: { type: "string" },
           description: "Optional allowed Host headers for DNS rebinding protection when binding non-localhost interfaces.",
         },
+        auth: {
+          type: "object",
+          additionalProperties: false,
+          description:
+            "Optional HTTP authentication settings. Multiple strategies can be enabled simultaneously (OAuth client_credentials, static Bearer tokens, API keys, and Basic auth).",
+          properties: {
+            publicUrl: {
+              type: "string",
+              description:
+                "Optional canonical public base URL (e.g. https://mcp.example.com) advertised in OAuth metadata and WWW-Authenticate headers.",
+            },
+            protectHealth: {
+              type: "boolean",
+              default: false,
+              description:
+                "Require authentication on GET /health. When false and auth is active, unauthenticated /health omits tool names.",
+            },
+            oauth: {
+              type: "object",
+              additionalProperties: false,
+              description: "Built-in OAuth 2.0 client_credentials token issuance and Bearer verification.",
+              properties: {
+                enabled: {
+                  type: "boolean",
+                  description:
+                    "Enable built-in OAuth 2.0 client_credentials server. Defaults to true when clients are configured.",
+                },
+                tokenEndpointPath: {
+                  type: "string",
+                  default: "/oauth/token",
+                  description: "Path for the OAuth 2.0 token endpoint.",
+                },
+                tokenTtlSeconds: {
+                  type: "integer",
+                  minimum: 1,
+                  default: 3600,
+                  description: "Lifetime in seconds of issued JWT access tokens.",
+                },
+                signingSecret: {
+                  type: "string",
+                  description:
+                    "HS256 secret used to sign/verify issued JWT access tokens (supports ${ENV_VAR}; random per-process secret generated if omitted).",
+                },
+                clients: {
+                  type: "array",
+                  default: [],
+                  description: "Configured confidential OAuth clients allowed to request access tokens.",
+                  items: {
+                    type: "object",
+                    additionalProperties: false,
+                    required: ["clientId", "clientSecret"],
+                    properties: {
+                      clientId: {
+                        type: "string",
+                        description: "OAuth 2.0 client_id.",
+                      },
+                      clientSecret: {
+                        type: "string",
+                        description: "OAuth 2.0 client_secret (supports ${ENV_VAR}).",
+                      },
+                      scopes: {
+                        type: "array",
+                        items: { type: "string" },
+                        description: "Optional allowed scopes for this client.",
+                      },
+                    },
+                  },
+                },
+              },
+            },
+            bearerTokens: {
+              type: "array",
+              items: { type: "string" },
+              default: [],
+              description: "Static Bearer tokens accepted via Authorization: Bearer <token> (supports ${ENV_VAR}).",
+            },
+            apiKeys: {
+              type: "object",
+              additionalProperties: false,
+              description: "Static API key header authentication.",
+              properties: {
+                header: {
+                  type: "string",
+                  default: "x-api-key",
+                  description: "HTTP header name carrying the API key (matched case-insensitively).",
+                },
+                keys: {
+                  type: "array",
+                  items: { type: "string" },
+                  default: [],
+                  description: "Accepted API key values (supports ${ENV_VAR}).",
+                },
+              },
+            },
+            basic: {
+              type: "array",
+              default: [],
+              description: "HTTP Basic authentication credentials.",
+              items: {
+                type: "object",
+                additionalProperties: false,
+                required: ["username", "password"],
+                properties: {
+                  username: {
+                    type: "string",
+                    description: "Basic auth username (must not contain ':').",
+                  },
+                  password: {
+                    type: "string",
+                    description: "Basic auth password (supports ${ENV_VAR}).",
+                  },
+                },
+              },
+            },
+          },
+        },
       },
     },
   },
@@ -762,6 +1414,283 @@ function checkStringArray(obj: Record<string, unknown>, key: string, prefix: str
     if (typeof val[i] !== "string" || val[i].trim().length === 0) {
       errors.push(`Invalid item at ${full}[${i}]: expected non-empty string`);
     }
+  }
+}
+
+function validateHttpAuthObject(
+  rawAuth: unknown,
+  httpObj: Record<string, unknown>,
+  errors: string[],
+  warnings: string[],
+): void {
+  if (!isPlainObject(rawAuth)) {
+    errors.push("Invalid type for http.auth: expected object");
+    return;
+  }
+
+  checkUnknownKeys(
+    rawAuth,
+    new Set(["publicUrl", "protectHealth", "oauth", "bearerTokens", "apiKeys", "basic"]),
+    "http.auth",
+    errors,
+  );
+  checkString(rawAuth, "publicUrl", "http.auth", errors);
+  if (typeof rawAuth.publicUrl === "string" && rawAuth.publicUrl.trim().length > 0) {
+    try {
+      normalizeHttpPublicUrl(rawAuth.publicUrl, "http.auth.publicUrl");
+    } catch (err) {
+      errors.push(err instanceof Error ? err.message : String(err));
+    }
+  }
+  checkBoolean(rawAuth, "protectHealth", "http.auth", errors);
+  checkStringArray(rawAuth, "bearerTokens", "http.auth", errors);
+
+  let hasOAuthActive = false;
+  let oauthExplicitlyDisabled = false;
+  let oauthSecretPlaceholderUsed = false;
+
+  const rawEnvOAuthClientId = process.env.PI_MCP_OAUTH_CLIENT_ID;
+  const rawEnvOAuthClientSecret = process.env.PI_MCP_OAUTH_CLIENT_SECRET;
+  const hasRawEnvClientId = rawEnvOAuthClientId !== undefined && rawEnvOAuthClientId.length > 0;
+  const hasRawEnvClientSecret = rawEnvOAuthClientSecret !== undefined && rawEnvOAuthClientSecret.length > 0;
+  const trimmedEnvClientId = rawEnvOAuthClientId?.trim();
+  const hasEnvOAuthClient = Boolean(trimmedEnvClientId && hasRawEnvClientSecret);
+
+  if (hasRawEnvClientId && (!trimmedEnvClientId || trimmedEnvClientId.length === 0)) {
+    errors.push("Invalid PI_MCP_OAUTH_CLIENT_ID: must be a non-empty string");
+  }
+
+  if ("oauth" in rawAuth) {
+    if (!isPlainObject(rawAuth.oauth)) {
+      errors.push("Invalid type for http.auth.oauth: expected object");
+    } else {
+      const oauth = rawAuth.oauth;
+      oauthExplicitlyDisabled = oauth.enabled === false;
+      checkUnknownKeys(
+        oauth,
+        new Set(["enabled", "tokenEndpointPath", "tokenTtlSeconds", "signingSecret", "clients"]),
+        "http.auth.oauth",
+        errors,
+      );
+      checkBoolean(oauth, "enabled", "http.auth.oauth", errors);
+      checkString(oauth, "tokenEndpointPath", "http.auth.oauth", errors);
+      checkIntegerRange(oauth, "tokenTtlSeconds", "http.auth.oauth", 1, undefined, errors);
+      checkString(oauth, "signingSecret", "http.auth.oauth", errors);
+
+      const tokenEndpointPath = normalizeEndpointPath(oauth.tokenEndpointPath, "/oauth/token");
+      const mcpPath = normalizeEndpointPath(httpObj.path, "/mcp");
+
+      let clientCount = 0;
+      if ("clients" in oauth) {
+        if (!Array.isArray(oauth.clients)) {
+          errors.push("Invalid type for http.auth.oauth.clients: expected array");
+        } else {
+          const seenIds = new Set<string>();
+          for (let i = 0; i < oauth.clients.length; i++) {
+            const client = oauth.clients[i];
+            const prefix = `http.auth.oauth.clients[${i}]`;
+            if (!isPlainObject(client)) {
+              errors.push(`Invalid type for ${prefix}: expected object`);
+              continue;
+            }
+            checkUnknownKeys(client, new Set(["clientId", "clientSecret", "scopes"]), prefix, errors);
+            if (!("clientId" in client)) {
+              errors.push(`Missing required key: ${prefix}.clientId`);
+            } else {
+              checkString(client, "clientId", prefix, errors);
+            }
+            if (!("clientSecret" in client)) {
+              errors.push(`Missing required key: ${prefix}.clientSecret`);
+            } else {
+              checkString(client, "clientSecret", prefix, errors);
+              if (extractPlaceholderName(client.clientSecret) === "PI_MCP_OAUTH_CLIENT_SECRET") {
+                oauthSecretPlaceholderUsed = true;
+              }
+            }
+            checkStringArray(client, "scopes", prefix, errors);
+            if (Array.isArray(client.scopes)) {
+              for (let j = 0; j < client.scopes.length; j++) {
+                const scopeVal = client.scopes[j];
+                if (typeof scopeVal === "string" && /\s/.test(scopeVal.trim())) {
+                  errors.push(
+                    `Invalid item at ${prefix}.scopes[${j}]: scope tokens must not contain whitespace`,
+                  );
+                }
+              }
+            }
+
+            if (typeof client.clientId === "string" && client.clientId.trim().length > 0) {
+              const id = client.clientId.trim();
+              if (seenIds.has(id)) {
+                errors.push(`Duplicate clientId at ${prefix}.clientId: ${id}`);
+              } else {
+                seenIds.add(id);
+                clientCount++;
+              }
+            }
+          }
+        }
+      }
+
+      const oauthActive = typeof oauth.enabled === "boolean" ? oauth.enabled : clientCount > 0 || hasEnvOAuthClient;
+      hasOAuthActive = oauthActive && (clientCount > 0 || hasEnvOAuthClient);
+      const publicUrlStr = typeof rawAuth.publicUrl === "string" ? rawAuth.publicUrl.trim() : undefined;
+      if (oauthActive) {
+        if (!isSafeLiteralUrlPath(tokenEndpointPath)) {
+          errors.push(
+            `Invalid value for http.auth.oauth.tokenEndpointPath: "${tokenEndpointPath}" must be a literal URL path`,
+          );
+        } else if (isConflictingOAuthTokenRoute(tokenEndpointPath, mcpPath, publicUrlStr)) {
+          errors.push(
+            `Invalid value for http.auth.oauth.tokenEndpointPath: "${tokenEndpointPath}" conflicts with reserved server routes`,
+          );
+        }
+        const envSigningSecret = process.env.PI_MCP_OAUTH_SIGNING_SECRET;
+        if (envSigningSecret && envSigningSecret.length > 0) {
+          if (Buffer.byteLength(envSigningSecret, "utf8") < MIN_HMAC_SIGNING_SECRET_BYTES) {
+            errors.push(
+              `Invalid OAuth signingSecret: must be at least ${MIN_HMAC_SIGNING_SECRET_BYTES} bytes (256 bits) for HS256`,
+            );
+          }
+        } else if (
+          typeof oauth.signingSecret === "string" &&
+          oauth.signingSecret.trim().length > 0 &&
+          !isEnvPlaceholder(oauth.signingSecret) &&
+          Buffer.byteLength(oauth.signingSecret, "utf8") < MIN_HMAC_SIGNING_SECRET_BYTES
+        ) {
+          errors.push(
+            `Invalid value for http.auth.oauth.signingSecret: must be at least ${MIN_HMAC_SIGNING_SECRET_BYTES} bytes (256 bits) for HS256`,
+          );
+        }
+      }
+      if (oauth.enabled === true && clientCount === 0 && !hasEnvOAuthClient) {
+        errors.push(
+          "http.auth.oauth.enabled is true without configured clients; set http.auth.oauth.clients or PI_MCP_OAUTH_CLIENT_ID / PI_MCP_OAUTH_CLIENT_SECRET.",
+        );
+      }
+      if (
+        oauthActive &&
+        typeof httpObj.host === "string" &&
+        httpObj.host !== "127.0.0.1" &&
+        httpObj.host !== "localhost" &&
+        httpObj.host !== "::1" &&
+        (typeof rawAuth.publicUrl !== "string" || !rawAuth.publicUrl.trim().startsWith("https://"))
+      ) {
+        warnings.push(
+          "http.auth.oauth is active on a non-localhost host without an https:// http.auth.publicUrl; OAuth 2.1 clients require HTTPS behind a reverse proxy for remote deployments.",
+        );
+      }
+    }
+  } else {
+    hasOAuthActive = hasEnvOAuthClient;
+  }
+
+  if (
+    (hasRawEnvClientId && !hasRawEnvClientSecret) ||
+    (!hasRawEnvClientId && hasRawEnvClientSecret && (oauthExplicitlyDisabled || !oauthSecretPlaceholderUsed))
+  ) {
+    errors.push("Both PI_MCP_OAUTH_CLIENT_ID and PI_MCP_OAUTH_CLIENT_SECRET must be set together");
+  }
+
+  let hasApiKeyActive = Boolean(process.env.PI_MCP_API_KEY?.trim());
+  const envApiKeyHeader = process.env.PI_MCP_API_KEY_HEADER;
+  if (envApiKeyHeader !== undefined && envApiKeyHeader.trim().length > 0 && !HTTP_HEADER_NAME_REGEX.test(envApiKeyHeader.trim())) {
+    errors.push(`Invalid API key header name in PI_MCP_API_KEY_HEADER "${envApiKeyHeader}": must be a valid HTTP header token`);
+  }
+  if ("apiKeys" in rawAuth) {
+    if (!isPlainObject(rawAuth.apiKeys)) {
+      errors.push("Invalid type for http.auth.apiKeys: expected object");
+    } else {
+      const apiKeys = rawAuth.apiKeys;
+      checkUnknownKeys(apiKeys, new Set(["header", "keys"]), "http.auth.apiKeys", errors);
+      checkString(apiKeys, "header", "http.auth.apiKeys", errors);
+      if (typeof apiKeys.header === "string" && apiKeys.header.trim().length > 0) {
+        if (!HTTP_HEADER_NAME_REGEX.test(apiKeys.header.trim())) {
+          errors.push(
+            `Invalid value for http.auth.apiKeys.header: "${apiKeys.header}" must be a valid HTTP header token`,
+          );
+        }
+      }
+      checkStringArray(apiKeys, "keys", "http.auth.apiKeys", errors);
+      const hasConfigKeys = Array.isArray(apiKeys.keys) && apiKeys.keys.length > 0;
+      if (!hasConfigKeys && !process.env.PI_MCP_API_KEY?.trim()) {
+        errors.push("http.auth.apiKeys is configured but no API keys are set (set http.auth.apiKeys.keys or PI_MCP_API_KEY)");
+      }
+      hasApiKeyActive = hasConfigKeys || Boolean(process.env.PI_MCP_API_KEY?.trim());
+    }
+  }
+
+  const rawEnvBasicUser = process.env.PI_MCP_BASIC_USERNAME;
+  const rawEnvBasicPass = process.env.PI_MCP_BASIC_PASSWORD;
+  const hasRawEnvBasicUser = rawEnvBasicUser !== undefined && rawEnvBasicUser.length > 0;
+  const hasRawEnvBasicPass = rawEnvBasicPass !== undefined && rawEnvBasicPass.length > 0;
+  const trimmedEnvBasicUser = rawEnvBasicUser?.trim();
+  if (hasRawEnvBasicUser && (!trimmedEnvBasicUser || trimmedEnvBasicUser.includes(":"))) {
+    errors.push('Invalid PI_MCP_BASIC_USERNAME: must be non-empty and must not contain ":"');
+  }
+  let hasBasicActive = Boolean(trimmedEnvBasicUser && hasRawEnvBasicPass);
+  let basicPassPlaceholderUsed = false;
+  if ("basic" in rawAuth) {
+    if (!Array.isArray(rawAuth.basic)) {
+      errors.push("Invalid type for http.auth.basic: expected array");
+    } else {
+      const seenUsers = new Set<string>();
+      for (let i = 0; i < rawAuth.basic.length; i++) {
+        const entry = rawAuth.basic[i];
+        const prefix = `http.auth.basic[${i}]`;
+        if (!isPlainObject(entry)) {
+          errors.push(`Invalid type for ${prefix}: expected object`);
+          continue;
+        }
+        checkUnknownKeys(entry, new Set(["username", "password"]), prefix, errors);
+        if (!("username" in entry)) {
+          errors.push(`Missing required key: ${prefix}.username`);
+        } else {
+          checkString(entry, "username", prefix, errors);
+          if (typeof entry.username === "string" && entry.username.includes(":")) {
+            errors.push(`Invalid value for ${prefix}.username: must not contain ":"`);
+          }
+        }
+        if (!("password" in entry)) {
+          errors.push(`Missing required key: ${prefix}.password`);
+        } else {
+          checkString(entry, "password", prefix, errors);
+          if (extractPlaceholderName(entry.password) === "PI_MCP_BASIC_PASSWORD") {
+            basicPassPlaceholderUsed = true;
+          }
+        }
+        if (typeof entry.username === "string" && entry.username.trim().length > 0) {
+          const user = entry.username.trim();
+          if (seenUsers.has(user)) {
+            errors.push(`Duplicate username at ${prefix}.username: ${user}`);
+          } else {
+            seenUsers.add(user);
+          }
+        }
+      }
+      if (rawAuth.basic.length > 0) {
+        hasBasicActive = true;
+      }
+    }
+  }
+  if (
+    (hasRawEnvBasicUser && !hasRawEnvBasicPass) ||
+    (!hasRawEnvBasicUser && hasRawEnvBasicPass && !basicPassPlaceholderUsed)
+  ) {
+    errors.push("Both PI_MCP_BASIC_USERNAME and PI_MCP_BASIC_PASSWORD must be set together");
+  }
+
+  const hasBearerActive =
+    (Array.isArray(rawAuth.bearerTokens) && rawAuth.bearerTokens.length > 0) ||
+    Boolean(process.env.PI_MCP_BEARER_TOKEN?.trim());
+  const hasAnyActiveMethod = hasOAuthActive || hasBearerActive || hasApiKeyActive || hasBasicActive;
+  if (rawAuth.protectHealth === true && !hasAnyActiveMethod) {
+    errors.push("http.auth.protectHealth is true, but no authentication methods are configured");
+  }
+  if (!oauthExplicitlyDisabled && !hasAnyActiveMethod) {
+    errors.push(
+      "http.auth is configured but no authentication methods are active; configure oauth clients, bearerTokens, apiKeys, or basic auth (or remove http.auth)",
+    );
   }
 }
 
@@ -890,7 +1819,7 @@ export function validateConfigObject(parsed: unknown): ConfigValidationResult {
       errors.push("Invalid type for http: expected object");
     } else {
       const http = parsed.http;
-      checkUnknownKeys(http, new Set(["host", "port", "path", "stateless", "allowedHosts"]), "http", errors);
+      checkUnknownKeys(http, new Set(["host", "port", "path", "stateless", "allowedHosts", "auth"]), "http", errors);
       checkString(http, "host", "http", errors);
       checkIntegerRange(http, "port", "http", 1, 65535, errors);
       checkString(http, "path", "http", errors);
@@ -906,6 +1835,10 @@ export function validateConfigObject(parsed: unknown): ConfigValidationResult {
         warnings.push(
           `http.host is "${http.host}" without http.allowedHosts; consider setting allowedHosts for non-localhost deployments.`,
         );
+      }
+
+      if ("auth" in http) {
+        validateHttpAuthObject(http.auth, http, errors, warnings);
       }
     }
   }

@@ -16,6 +16,7 @@ An MCP (Model Context Protocol) server providing Pi Agent's 8 built-in coding to
 - **Dual Transports**:
   - `stdio` (default)
   - Streamable HTTP (`--http`, supporting stateful `mcp-session-id` mode and `--stateless` mode, plus `GET /health`).
+  - Optional **Multi-Strategy HTTP Authentication** (any enabled method can coexist): built-in OAuth 2.0 `client_credentials` (`client_id` + `client_secret` with `.well-known` discovery & JWT issuance), static Bearer tokens, API Key header (`x-api-key`), and HTTP Basic auth.
 
 ## Quick Start (`npx`)
 
@@ -70,6 +71,55 @@ Or stateless HTTP:
 ```bash
 node dist/cli.js --http --stateless --port 3000
 ```
+
+### HTTP Authentication (Optional, Multi-Strategy)
+
+When running with `--http`, you can enable any combination of OAuth 2.0 `client_credentials` (`client_id` + `client_secret`), static Bearer tokens, API key headers, and HTTP Basic auth via `http.auth` in `pi-mcp.config.json` (with optional `${ENV_VAR}` placeholders) or environment variables:
+
+```bash
+PI_MCP_OAUTH_CLIENT_ID="my-client" \
+PI_MCP_OAUTH_CLIENT_SECRET="my-secret" \
+PI_MCP_OAUTH_SIGNING_SECRET="long-random-hmac-secret-at-least-32-bytes" \
+PI_MCP_API_KEY="my-api-key" \
+node dist/cli.js --http --port 3000
+```
+
+Or in `pi-mcp.config.json`:
+
+```json
+{
+  "http": {
+    "host": "127.0.0.1",
+    "port": 3000,
+    "path": "/mcp",
+    "auth": {
+      "publicUrl": "https://mcp.example.com",
+      "oauth": {
+        "clients": [
+          {
+            "clientId": "my-client",
+            "clientSecret": "${PI_MCP_OAUTH_CLIENT_SECRET}",
+            "scopes": ["mcp:tools"]
+          }
+        ],
+        "signingSecret": "${PI_MCP_OAUTH_SIGNING_SECRET}",
+        "tokenEndpointPath": "/oauth/token",
+        "tokenTtlSeconds": 3600
+      },
+      "bearerTokens": ["${PI_MCP_BEARER_TOKEN}"],
+      "apiKeys": {
+        "header": "x-api-key",
+        "keys": ["${PI_MCP_API_KEY}"]
+      },
+      "basic": [
+        { "username": "agent", "password": "${PI_MCP_BASIC_PASSWORD}" }
+      ]
+    }
+  }
+}
+```
+
+When OAuth is enabled, the server exposes `GET /.well-known/oauth-protected-resource<path>`, `GET /.well-known/oauth-authorization-server`, and `POST /oauth/token` (`client_secret_basic` and `client_secret_post`, `grant_type=client_credentials`). In stateful mode, sessions are bound to the authenticated principal. For non-localhost deployments, terminate TLS at a reverse proxy and set `http.auth.publicUrl` to your `https://` URL plus `http.allowedHosts`.
 
 ## Manage Community Tool Plugins
 
@@ -156,5 +206,16 @@ Lookup order: `--config` / `PI_MCP_CONFIG` → `./pi-mcp.config.json` → `~/.pi
 | `http.path` | `string` | `"/mcp"` | Overridden by `--path` |
 | `http.stateless` | `boolean` | `false` | Overridden by `--stateless` |
 | `http.allowedHosts` | `string[]` | — | Recommended when binding non-localhost interfaces |
+| `http.auth.publicUrl` | `string` | — | Canonical public base URL (`http://` or `https://`) for OAuth metadata |
+| `http.auth.protectHealth` | `boolean` | `false` | Require auth on `GET /health` (unauthenticated omits `tools` when auth active) |
+| `http.auth.oauth.enabled` | `boolean` | `clients.length > 0` | Enable built-in OAuth 2.0 `client_credentials` server |
+| `http.auth.oauth.tokenEndpointPath` | `string` | `"/oauth/token"` | Token endpoint path (`client_secret_basic` / `client_secret_post`) |
+| `http.auth.oauth.tokenTtlSeconds` | `integer >= 1` | `3600` | Issued JWT access token lifetime in seconds |
+| `http.auth.oauth.signingSecret` | `string` | random per-process | HMAC-SHA256 secret (`>= 32` bytes / 256 bits; supports `${ENV_VAR}` / `PI_MCP_OAUTH_SIGNING_SECRET`) |
+| `http.auth.oauth.clients` | `array` | `[]` | `{ clientId, clientSecret, scopes? }` (or `PI_MCP_OAUTH_CLIENT_ID` / `_SECRET`) |
+| `http.auth.bearerTokens` | `string[]` | `[]` | Static `Authorization: Bearer` tokens (or `PI_MCP_BEARER_TOKEN`) |
+| `http.auth.apiKeys.header` | `string` | `"x-api-key"` | API key header name (or `PI_MCP_API_KEY_HEADER`) |
+| `http.auth.apiKeys.keys` | `string[]` | `[]` | Static API keys (or `PI_MCP_API_KEY`) |
+| `http.auth.basic` | `array` | `[]` | `{ username, password }` (or `PI_MCP_BASIC_USERNAME` / `_PASSWORD`) |
 
 > **Note on `grep` & `find`**: When `rg` (ripgrep) or `fd` / `fdfind` is available on `PATH`, `grep` and `find` use it for maximum speed; otherwise they automatically fall back to pure Node traversal honoring `.gitignore` rules.

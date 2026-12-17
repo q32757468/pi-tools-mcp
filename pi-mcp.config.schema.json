@@ -217,6 +217,129 @@
             "type": "string"
           },
           "description": "Optional allowed Host headers for DNS rebinding protection when binding non-localhost interfaces."
+        },
+        "auth": {
+          "type": "object",
+          "additionalProperties": false,
+          "description": "Optional HTTP authentication settings. Multiple strategies can be enabled simultaneously (OAuth client_credentials, static Bearer tokens, API keys, and Basic auth).",
+          "properties": {
+            "publicUrl": {
+              "type": "string",
+              "description": "Optional canonical public base URL (e.g. https://mcp.example.com) advertised in OAuth metadata and WWW-Authenticate headers."
+            },
+            "protectHealth": {
+              "type": "boolean",
+              "default": false,
+              "description": "Require authentication on GET /health. When false and auth is active, unauthenticated /health omits tool names."
+            },
+            "oauth": {
+              "type": "object",
+              "additionalProperties": false,
+              "description": "Built-in OAuth 2.0 client_credentials token issuance and Bearer verification.",
+              "properties": {
+                "enabled": {
+                  "type": "boolean",
+                  "description": "Enable built-in OAuth 2.0 client_credentials server. Defaults to true when clients are configured."
+                },
+                "tokenEndpointPath": {
+                  "type": "string",
+                  "default": "/oauth/token",
+                  "description": "Path for the OAuth 2.0 token endpoint."
+                },
+                "tokenTtlSeconds": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "default": 3600,
+                  "description": "Lifetime in seconds of issued JWT access tokens."
+                },
+                "signingSecret": {
+                  "type": "string",
+                  "description": "HS256 secret used to sign/verify issued JWT access tokens (supports ${ENV_VAR}; random per-process secret generated if omitted)."
+                },
+                "clients": {
+                  "type": "array",
+                  "default": [],
+                  "description": "Configured confidential OAuth clients allowed to request access tokens.",
+                  "items": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": [
+                      "clientId",
+                      "clientSecret"
+                    ],
+                    "properties": {
+                      "clientId": {
+                        "type": "string",
+                        "description": "OAuth 2.0 client_id."
+                      },
+                      "clientSecret": {
+                        "type": "string",
+                        "description": "OAuth 2.0 client_secret (supports ${ENV_VAR})."
+                      },
+                      "scopes": {
+                        "type": "array",
+                        "items": {
+                          "type": "string"
+                        },
+                        "description": "Optional allowed scopes for this client."
+                      }
+                    }
+                  }
+                }
+              }
+            },
+            "bearerTokens": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "default": [],
+              "description": "Static Bearer tokens accepted via Authorization: Bearer <token> (supports ${ENV_VAR})."
+            },
+            "apiKeys": {
+              "type": "object",
+              "additionalProperties": false,
+              "description": "Static API key header authentication.",
+              "properties": {
+                "header": {
+                  "type": "string",
+                  "default": "x-api-key",
+                  "description": "HTTP header name carrying the API key (matched case-insensitively)."
+                },
+                "keys": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  },
+                  "default": [],
+                  "description": "Accepted API key values (supports ${ENV_VAR})."
+                }
+              }
+            },
+            "basic": {
+              "type": "array",
+              "default": [],
+              "description": "HTTP Basic authentication credentials.",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "username",
+                  "password"
+                ],
+                "properties": {
+                  "username": {
+                    "type": "string",
+                    "description": "Basic auth username (must not contain ':')."
+                  },
+                  "password": {
+                    "type": "string",
+                    "description": "Basic auth password (supports ${ENV_VAR})."
+                  }
+                }
+              }
+            }
+          }
         }
       }
     }

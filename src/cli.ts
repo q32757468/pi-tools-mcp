@@ -4,6 +4,7 @@ import {
   CONFIG_JSON_SCHEMA,
   loadConfig,
   PACKAGE_VERSION,
+  redactConfigForDisplay,
   resolveConfigFilePath,
   resolveMaybeRelative,
   validateConfigFile,
@@ -67,6 +68,14 @@ Init Config Options:
 
 Config Lookup Order:
   --config / PI_MCP_CONFIG -> ./pi-mcp.config.json -> ~/.pi-tools-mcp/pi-mcp.config.json -> defaults
+
+HTTP Auth Env Vars (when running --http; multiple methods can coexist):
+  PI_MCP_OAUTH_CLIENT_ID / PI_MCP_OAUTH_CLIENT_SECRET   Enable OAuth client_credentials grant
+  PI_MCP_OAUTH_SIGNING_SECRET / PI_MCP_OAUTH_SCOPES     Optional JWT HMAC secret and default scopes
+  PI_MCP_HTTP_PUBLIC_URL (or PI_MCP_OAUTH_PUBLIC_URL)    Canonical public base URL (e.g. https://mcp.example.com)
+  PI_MCP_BEARER_TOKEN                                   Static Authorization: Bearer <token>
+  PI_MCP_API_KEY / PI_MCP_API_KEY_HEADER                Static API key (default header: x-api-key)
+  PI_MCP_BASIC_USERNAME / PI_MCP_BASIC_PASSWORD         HTTP Basic authentication credentials
 
 Install Options:
       --link                Link external local path in settings.json instead of copying
@@ -224,7 +233,7 @@ async function main(): Promise<void> {
         stateless: args.stateless,
       });
       process.stdout.write(
-        `${JSON.stringify({ configPath: loaded.configPath ?? null, config: loaded.config }, null, 2)}\n`,
+        `${JSON.stringify({ configPath: loaded.configPath ?? null, config: redactConfigForDisplay(loaded.config) }, null, 2)}\n`,
       );
       return;
     }
@@ -340,8 +349,9 @@ async function main(): Promise<void> {
 
   if (args.http) {
     const running = await startHttpServer(runtime, config.http);
+    const authSummary = running.authMethods.length > 0 ? running.authMethods.join(",") : "none";
     console.error(
-      `[pi-tools-mcp] HTTP server listening at ${running.url} (mode=${config.http.stateless ? "stateless" : "stateful"}, cwd=${config.cwd}, pluginsDir=${config.pluginsDir})`,
+      `[pi-tools-mcp] HTTP server listening at ${running.url} (mode=${config.http.stateless ? "stateless" : "stateful"}, auth=${authSummary}, cwd=${config.cwd}, pluginsDir=${config.pluginsDir})`,
     );
 
     const shutdown = async () => {
