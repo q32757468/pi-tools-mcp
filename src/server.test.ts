@@ -1262,4 +1262,14 @@ export default function (pi: ExtensionAPI) {
       });
     }
   });
+
+  it("prints CLI help covering discovered skills, config lookup scope, stdio behavior, and /health", async () => {
+    const cliPath = path.join(PROJECT_ROOT, "dist", "cli.js");
+    const { stdout } = await execFileAsync(process.execPath, [cliPath, "-h"]);
+    assert.match(stdout, /discovered skills/);
+    assert.match(stdout, /shell cwd, not --cwd/);
+    assert.match(stdout, /blocks waiting for JSON-RPC on stdin/);
+    assert.match(stdout, /GET \/health/);
+    assert.match(stdout, /protectHealth=true/);
+  });
 });

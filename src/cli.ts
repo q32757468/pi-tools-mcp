@@ -41,27 +41,27 @@ function printHelp(): void {
   const helpText = `pi-tools-mcp — MCP server exposing Pi Agent's built-in tools & community tool plugins
 
 Usage:
-  pi-tools-mcp [serve] [options]          Start MCP server (default: stdio)
+  pi-tools-mcp [serve] [options]          Start MCP server (default: stdio; use --http for HTTP server)
   pi-tools-mcp install <source> [opts]    Install a community plugin into pluginsDir
   pi-tools-mcp remove <name|source>       Remove an installed plugin from pluginsDir
   pi-tools-mcp update [source]            Update installed npm/git plugins
-  pi-tools-mcp list                       List installed plugins and exposed MCP tools
+  pi-tools-mcp list [options]             List installed plugins, exposed MCP tools, and discovered skills
   pi-tools-mcp init-config [path]         Write default pi-mcp.config.json (default: ./pi-mcp.config.json)
-  pi-tools-mcp config show                Print resolved config path and effective merged JSON config
-  pi-tools-mcp config path                Print the resolved config file path (or none)
+  pi-tools-mcp config show [options]      Print resolved config path and effective merged JSON config
+  pi-tools-mcp config path [options]      Print the resolved config file path (or none)
   pi-tools-mcp config schema              Print full JSON Schema for pi-mcp.config.json
   pi-tools-mcp config validate [path]     Validate a config file (unknown keys, types, ranges)
 
-Server Options:
-  -c, --config <path>       Path to config JSON (or set PI_MCP_CONFIG)
-      --cwd <path>          Working directory for tools (or set PI_MCP_CWD)
+Common / Server Options:
+  -c, --config <path>       Path to config JSON (or set PI_MCP_CONFIG; also for list/config)
+      --cwd <path>          Working directory for tools (or set PI_MCP_CWD; also for list/config show)
       --plugins-dir <path>  Plugins directory (default: ~/.pi-tools-mcp/plugins, or PI_MCP_PLUGINS_DIR)
-      --skill <path>        Additional skill file or directory (repeatable)
+      --skill <path>        Additional skill file or directory (repeatable; also for list)
       --http                Run Streamable HTTP transport instead of stdio
-      --stdio               Run stdio transport (default)
+      --stdio               Run stdio transport (default; blocks waiting for JSON-RPC on stdin)
       --host <host>         HTTP bind hostname (default: 127.0.0.1)
       --port <port>         HTTP port (default: 3000)
-      --path <path>         HTTP MCP endpoint path (default: /mcp)
+      --path <path>         HTTP MCP endpoint path (default: /mcp; health endpoint is always /health)
       --stateless           Enable stateless Streamable HTTP mode
   -h, --help                Show help
   -v, --version             Show version
@@ -70,7 +70,10 @@ Init Config Options:
       --force               Overwrite existing config file
 
 Config Lookup Order:
-  --config / PI_MCP_CONFIG -> ./pi-mcp.config.json -> ~/.pi-tools-mcp/pi-mcp.config.json -> defaults
+  --config / PI_MCP_CONFIG -> ./pi-mcp.config.json (shell cwd, not --cwd) -> ~/.pi-tools-mcp/pi-mcp.config.json -> defaults
+
+HTTP Notes (when running --http):
+  Health endpoint           GET /health (fixed path regardless of --path; gated only if http.auth.protectHealth=true)
 
 HTTP Auth Env Vars (when running --http; multiple methods can coexist):
   PI_MCP_OAUTH_CLIENT_ID / PI_MCP_OAUTH_CLIENT_SECRET   Enable OAuth client_credentials grant
@@ -403,6 +406,11 @@ async function main(): Promise<void> {
     return;
   }
 
+  if (process.stdin.isTTY) {
+    console.error(
+      "[pi-tools-mcp] Running in stdio mode and waiting for MCP JSON-RPC on stdin (use --http for HTTP server, or -h for help).",
+    );
+  }
   await runStdioServer(runtime);
 }
 
