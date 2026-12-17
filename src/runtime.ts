@@ -12,6 +12,13 @@ import {
 } from "./extension-loader.js";
 import { readPluginSettings } from "./package-store.js";
 import {
+  buildSkillToolDescription,
+  loadSkills,
+  type LoadSkillsResult,
+  type Skill,
+  type SkillDiagnostic,
+} from "./skills.js";
+import {
   createBashToolDefinition,
   createEditToolDefinition,
   createFindToolDefinition,
@@ -19,6 +26,7 @@ import {
   createLsToolDefinition,
   createPowerShellToolDefinition,
   createReadToolDefinition,
+  createSkillToolDefinition,
   createSyntheticSourceInfo,
   createWriteToolDefinition,
   wrapToolDefinition,
@@ -48,6 +56,7 @@ const BUILTIN_TOOL_NAMES = new Set([
   "grep",
   "find",
   "ls",
+  "skill",
 ]);
 
 const BUILTIN_MCP_ANNOTATIONS: Record<
@@ -58,6 +67,7 @@ const BUILTIN_MCP_ANNOTATIONS: Record<
   grep: { readOnlyHint: true, idempotentHint: true, openWorldHint: false },
   find: { readOnlyHint: true, idempotentHint: true, openWorldHint: false },
   ls: { readOnlyHint: true, idempotentHint: true, openWorldHint: false },
+  skill: { readOnlyHint: true, idempotentHint: true, openWorldHint: false },
   edit: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
   write: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false },
   bash: { readOnlyHint: false, destructiveHint: true, openWorldHint: true },
@@ -77,6 +87,16 @@ interface ManagedToolEntry {
 export interface RuntimeLoadDiagnostics {
   extensionErrors: Array<{ path: string; error: string }>;
   extensionWarnings: Array<{ path: string; warning: string }>;
+  skillDiagnostics: SkillDiagnostic[];
+}
+
+export interface PiToolRuntimeOptions {
+  /** Highest-precedence explicit skill paths (e.g. CLI --skill flags). */
+  cliSkillPaths?: string[];
+  /** Override Pi's agent config directory (defaults to PI_CODING_AGENT_DIR or ~/.pi/agent). */
+  agentDir?: string;
+  /** Override user home directory (defaults to os.homedir()). */
+  homeDir?: string;
 }
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
@@ -133,6 +153,7 @@ function buildConfiguredModel(config: PiMcpConfig): ConfiguredModel {
 
 export class PiToolRuntime {
   readonly config: PiMcpConfig;
+  private readonly runtimeOptions: PiToolRuntimeOptions;
   private runner!: ToolExtensionRunner;
   private coreBindings?: ExtensionCoreBindings;
   private currentModel: ConfiguredModel;
@@ -141,6 +162,7 @@ export class PiToolRuntime {
   private builtinEntries = new Map<string, ManagedToolEntry>();
   private allEntries = new Map<string, ManagedToolEntry>();
   private activeToolNames: string[] = [];
+  private loadedSkills: Skill[] = [];
   private toolsChangedListeners = new Set<() => void>();
   private nestedCallCounter = 0;
   private disposed = false;
@@ -148,10 +170,12 @@ export class PiToolRuntime {
   private diagnostics: RuntimeLoadDiagnostics = {
     extensionErrors: [],
     extensionWarnings: [],
+    skillDiagnostics: [],
   };
 
-  constructor(config: PiMcpConfig) {
+  constructor(config: PiMcpConfig, options: PiToolRuntimeOptions = {}) {
     this.config = config;
+    this.runtimeOptions = options;
     this.currentModel = buildConfiguredModel(config);
     this.currentThinkingLevel = config.modelContext.thinkingLevel;
   }
@@ -173,6 +197,7 @@ export class PiToolRuntime {
     this.diagnostics = {
       extensionErrors: extensionsResult.errors,
       extensionWarnings: extensionsResult.warnings,
+      skillDiagnostics: [],
     };
 
     for (const err of this.diagnostics.extensionErrors) {
@@ -202,13 +227,45 @@ export class PiToolRuntime {
     return this.diagnostics;
   }
 
+  getLoadedSkills(): Skill[] {
+    return [...this.loadedSkills];
+  }
+
   onToolsChanged(listener: () => void): () => void {
     this.toolsChangedListeners.add(listener);
     return () => this.toolsChangedListeners.delete(listener);
   }
 
+  private handleSkillsLoaded(result: LoadSkillsResult): void {
+    this.loadedSkills = result.skills;
+    this.diagnostics.skillDiagnostics = result.diagnostics;
+
+    const entry = this.allEntries.get("skill");
+    if (!entry || !entry.isBuiltin) {
+      return;
+    }
+
+    const nextDescription = buildSkillToolDescription(
+      result.skills,
+      this.config.skills.maxDescriptionChars,
+    );
+    if (entry.mcpTool.description === nextDescription) {
+      return;
+    }
+
+    entry.definition.description = nextDescription;
+    entry.agentTool.description = nextDescription;
+    entry.mcpTool.description = nextDescription;
+
+    if (this.initialized) {
+      for (const listener of this.toolsChangedListeners) {
+        listener();
+      }
+    }
+  }
+
   private buildBuiltinEntries(): void {
-    const { cwd, modelContext, bash } = this.config;
+    const { cwd, modelContext, bash, skills } = this.config;
     const resizeOptions = {
       maxWidth: modelContext.imageResize.maxWidth,
       maxHeight: modelContext.imageResize.maxHeight,
@@ -235,6 +292,40 @@ export class PiToolRuntime {
       createFindToolDefinition(cwd),
       createLsToolDefinition(cwd),
     ];
+
+    if (skills.enabled) {
+      const skillsResult = loadSkills({
+        cwd,
+        agentDir: this.runtimeOptions.agentDir,
+        homeDir: this.runtimeOptions.homeDir,
+        includeDefaultPaths: skills.includeDefaultPaths,
+        includeProjectSkills: skills.includeProjectSkills,
+        cliSkillPaths: this.runtimeOptions.cliSkillPaths,
+        skillPaths: skills.paths,
+      });
+      this.loadedSkills = skillsResult.skills;
+      this.diagnostics.skillDiagnostics = skillsResult.diagnostics;
+      for (const diag of skillsResult.diagnostics) {
+        console.error(`[pi-tools-mcp] Skill ${diag.type} (${diag.path}): ${diag.message}`);
+      }
+      definitions.push(
+        createSkillToolDefinition(cwd, {
+          agentDir: this.runtimeOptions.agentDir,
+          homeDir: this.runtimeOptions.homeDir,
+          includeDefaultPaths: skills.includeDefaultPaths,
+          includeProjectSkills: skills.includeProjectSkills,
+          cliSkillPaths: this.runtimeOptions.cliSkillPaths,
+          skillPaths: skills.paths,
+          maxDescriptionChars: skills.maxDescriptionChars,
+          maxSupportFiles: skills.maxSupportFiles,
+          initialSkills: this.loadedSkills,
+          onSkillsLoaded: (res) => this.handleSkillsLoaded(res),
+        }),
+      );
+    } else {
+      this.loadedSkills = [];
+      this.diagnostics.skillDiagnostics = [];
+    }
 
     this.builtinEntries.clear();
     for (const definition of definitions) {

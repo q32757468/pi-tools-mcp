@@ -184,6 +184,48 @@
         }
       }
     },
+    "skills": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Pi Agent Skills discovery and `skill` tool options.",
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+          "default": true,
+          "description": "Enable the built-in `skill` tool."
+        },
+        "includeDefaultPaths": {
+          "type": "boolean",
+          "default": true,
+          "description": "Scan Pi's default skill locations (~/.pi/agent/skills, ~/.agents/skills, .pi/skills, and ancestor .agents/skills)."
+        },
+        "includeProjectSkills": {
+          "type": "boolean",
+          "default": true,
+          "description": "Scan project-local skill directories (.pi/skills and ancestor .agents/skills)."
+        },
+        "paths": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [],
+          "description": "Optional extra skill directories or markdown files loaded in addition to default paths."
+        },
+        "maxDescriptionChars": {
+          "type": "integer",
+          "minimum": 1,
+          "default": 8000,
+          "description": "Maximum character budget for embedding <available_skills> inside the `skill` tool description."
+        },
+        "maxSupportFiles": {
+          "type": "integer",
+          "minimum": 0,
+          "default": 50,
+          "description": "Maximum supporting file paths listed in <skill_files> for directory-based skills (0 disables)."
+        }
+      }
+    },
     "http": {
       "type": "object",
       "additionalProperties": false,

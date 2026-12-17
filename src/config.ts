@@ -106,6 +106,21 @@ export interface PluginsConfig {
   additionalExtensionPaths: string[];
 }
 
+export interface SkillsConfig {
+  /** Enable the built-in `skill` tool. Default: true */
+  enabled: boolean;
+  /** Scan Pi's default project and user skill directories. Default: true */
+  includeDefaultPaths: boolean;
+  /** Scan project-local skill directories (.pi/skills and ancestor .agents/skills). Default: true */
+  includeProjectSkills: boolean;
+  /** Optional extra skill directories or markdown files loaded in addition to default paths. */
+  paths: string[];
+  /** Maximum character budget for embedding <available_skills> inside the `skill` tool description. Default: 8000 */
+  maxDescriptionChars: number;
+  /** Maximum supporting file paths listed in <skill_files> for directory-based skills (0 disables). Default: 50 */
+  maxSupportFiles: number;
+}
+
 export interface OAuthClientConfig {
   /** OAuth 2.0 confidential client ID. */
   clientId: string;
@@ -196,6 +211,8 @@ export interface PiMcpConfig {
   outputLimits: OutputLimitsConfig;
   /** Community plugin runtime options. */
   plugins: PluginsConfig;
+  /** Pi Agent Skills discovery and `skill` tool options. */
+  skills: SkillsConfig;
   /** HTTP transport settings. */
   http: HttpServerConfig;
 }
@@ -210,6 +227,7 @@ export type PartialPiMcpConfig = {
   bash?: Partial<BashToolConfig>;
   outputLimits?: Partial<OutputLimitsConfig>;
   plugins?: Partial<PluginsConfig>;
+  skills?: Partial<SkillsConfig>;
   http?: Partial<Omit<HttpServerConfig, "auth">> & {
     auth?: PartialHttpAuthConfig;
   };
@@ -273,6 +291,14 @@ export function createDefaultConfig(baseDir?: string): PiMcpConfig {
       allowToolOverrides: true,
       includeInactiveExtensionTools: true,
       additionalExtensionPaths: [],
+    },
+    skills: {
+      enabled: true,
+      includeDefaultPaths: true,
+      includeProjectSkills: true,
+      paths: [],
+      maxDescriptionChars: 8000,
+      maxSupportFiles: 50,
     },
     http: {
       host: "127.0.0.1",
@@ -822,6 +848,7 @@ export function loadConfig(options: LoadConfigOptions = {}): LoadedConfig {
   const rawBash = raw.bash ?? {};
   const rawLimits = raw.outputLimits ?? {};
   const rawPlugins = raw.plugins ?? {};
+  const rawSkills = raw.skills ?? {};
   const rawHttp = raw.http ?? {};
 
   const configuredCwd = options.cwd ?? process.env.PI_MCP_CWD ?? raw.cwd;
@@ -847,6 +874,12 @@ export function loadConfig(options: LoadConfigOptions = {}): LoadedConfig {
         .filter((entry): entry is string => typeof entry === "string" && entry.trim().length > 0)
         .map((entry) => resolveMaybeRelative(entry.trim(), configBaseDir))
     : defaults.plugins.additionalExtensionPaths;
+
+  const skillPaths = Array.isArray(rawSkills.paths)
+    ? rawSkills.paths
+        .filter((entry): entry is string => typeof entry === "string" && entry.trim().length > 0)
+        .map((entry) => resolveMaybeRelative(entry.trim(), configBaseDir))
+    : defaults.skills.paths;
 
   const httpPath = options.httpPath ?? (typeof rawHttp.path === "string" && rawHttp.path ? rawHttp.path : defaults.http.path);
   const normalizedHttpPath = httpPath.startsWith("/") ? httpPath : `/${httpPath}`;
@@ -921,6 +954,20 @@ export function loadConfig(options: LoadConfigOptions = {}): LoadedConfig {
           ? rawPlugins.includeInactiveExtensionTools
           : defaults.plugins.includeInactiveExtensionTools,
       additionalExtensionPaths,
+    },
+    skills: {
+      enabled: typeof rawSkills.enabled === "boolean" ? rawSkills.enabled : defaults.skills.enabled,
+      includeDefaultPaths:
+        typeof rawSkills.includeDefaultPaths === "boolean"
+          ? rawSkills.includeDefaultPaths
+          : defaults.skills.includeDefaultPaths,
+      includeProjectSkills:
+        typeof rawSkills.includeProjectSkills === "boolean"
+          ? rawSkills.includeProjectSkills
+          : defaults.skills.includeProjectSkills,
+      paths: skillPaths,
+      maxDescriptionChars: asPositiveInt(rawSkills.maxDescriptionChars, defaults.skills.maxDescriptionChars),
+      maxSupportFiles: asNonNegativeInt(rawSkills.maxSupportFiles, defaults.skills.maxSupportFiles),
     },
     http: {
       host:
@@ -1145,6 +1192,47 @@ export const CONFIG_JSON_SCHEMA = {
           items: { type: "string" },
           default: [],
           description: "Optional extra local extension paths loaded in addition to pluginsDir.",
+        },
+      },
+    },
+    skills: {
+      type: "object",
+      additionalProperties: false,
+      description: "Pi Agent Skills discovery and `skill` tool options.",
+      properties: {
+        enabled: {
+          type: "boolean",
+          default: true,
+          description: "Enable the built-in `skill` tool.",
+        },
+        includeDefaultPaths: {
+          type: "boolean",
+          default: true,
+          description:
+            "Scan Pi's default skill locations (~/.pi/agent/skills, ~/.agents/skills, .pi/skills, and ancestor .agents/skills).",
+        },
+        includeProjectSkills: {
+          type: "boolean",
+          default: true,
+          description: "Scan project-local skill directories (.pi/skills and ancestor .agents/skills).",
+        },
+        paths: {
+          type: "array",
+          items: { type: "string" },
+          default: [],
+          description: "Optional extra skill directories or markdown files loaded in addition to default paths.",
+        },
+        maxDescriptionChars: {
+          type: "integer",
+          minimum: 1,
+          default: 8000,
+          description: "Maximum character budget for embedding <available_skills> inside the `skill` tool description.",
+        },
+        maxSupportFiles: {
+          type: "integer",
+          minimum: 0,
+          default: 50,
+          description: "Maximum supporting file paths listed in <skill_files> for directory-based skills (0 disables).",
         },
       },
     },
@@ -1704,7 +1792,7 @@ export function validateConfigObject(parsed: unknown): ConfigValidationResult {
 
   checkUnknownKeys(
     parsed,
-    new Set(["$schema", "cwd", "pluginsDir", "modelContext", "bash", "outputLimits", "plugins", "http"]),
+    new Set(["$schema", "cwd", "pluginsDir", "modelContext", "bash", "outputLimits", "plugins", "skills", "http"]),
     "",
     errors,
   );
@@ -1814,6 +1902,33 @@ export function validateConfigObject(parsed: unknown): ConfigValidationResult {
     }
   }
 
+  if ("skills" in parsed) {
+    if (!isPlainObject(parsed.skills)) {
+      errors.push("Invalid type for skills: expected object");
+    } else {
+      const skills = parsed.skills;
+      checkUnknownKeys(
+        skills,
+        new Set([
+          "enabled",
+          "includeDefaultPaths",
+          "includeProjectSkills",
+          "paths",
+          "maxDescriptionChars",
+          "maxSupportFiles",
+        ]),
+        "skills",
+        errors,
+      );
+      checkBoolean(skills, "enabled", "skills", errors);
+      checkBoolean(skills, "includeDefaultPaths", "skills", errors);
+      checkBoolean(skills, "includeProjectSkills", "skills", errors);
+      checkStringArray(skills, "paths", "skills", errors);
+      checkIntegerRange(skills, "maxDescriptionChars", "skills", 1, undefined, errors);
+      checkIntegerRange(skills, "maxSupportFiles", "skills", 0, undefined, errors);
+    }
+  }
+
   if ("http" in parsed) {
     if (!isPlainObject(parsed.http)) {
       errors.push("Invalid type for http: expected object");
@@ -1879,6 +1994,14 @@ export function writeDefaultConfigFile(targetPath: string, options: WriteDefault
       allowToolOverrides: defaults.plugins.allowToolOverrides,
       includeInactiveExtensionTools: defaults.plugins.includeInactiveExtensionTools,
       additionalExtensionPaths: [],
+    },
+    skills: {
+      enabled: defaults.skills.enabled,
+      includeDefaultPaths: defaults.skills.includeDefaultPaths,
+      includeProjectSkills: defaults.skills.includeProjectSkills,
+      paths: [],
+      maxDescriptionChars: defaults.skills.maxDescriptionChars,
+      maxSupportFiles: defaults.skills.maxSupportFiles,
     },
     http: {
       host: defaults.http.host,

@@ -18,9 +18,15 @@ test("CONFIG_JSON_SCHEMA describes all top-level and optional config keys", () =
   assert.equal(CONFIG_JSON_SCHEMA.$id, CONFIG_SCHEMA_URL);
   assert.equal(CONFIG_JSON_SCHEMA.additionalProperties, false);
   const props = CONFIG_JSON_SCHEMA.properties;
-  for (const key of ["$schema", "cwd", "pluginsDir", "modelContext", "bash", "outputLimits", "plugins", "http"]) {
+  for (const key of ["$schema", "cwd", "pluginsDir", "modelContext", "bash", "outputLimits", "plugins", "skills", "http"]) {
     assert(key in props, `Missing schema property: ${key}`);
   }
+  assert("enabled" in props.skills.properties);
+  assert("includeDefaultPaths" in props.skills.properties);
+  assert("includeProjectSkills" in props.skills.properties);
+  assert("paths" in props.skills.properties);
+  assert("maxDescriptionChars" in props.skills.properties);
+  assert("maxSupportFiles" in props.skills.properties);
   assert("shellPath" in props.bash.properties);
   assert("commandPrefix" in props.bash.properties);
   assert("allowedHosts" in props.http.properties);
@@ -66,6 +72,12 @@ test("validateConfigObject catches unknown keys, bad types, enums, and emits non
     plugins: {
       allowToolCallHook: true, // typo
     },
+    skills: {
+      enable: true, // typo
+      maxDescriptionChars: 0,
+      maxSupportFiles: -1,
+      paths: [""],
+    },
     http: {
       host: "0.0.0.0",
       port: 70000,
@@ -80,6 +92,13 @@ test("validateConfigObject catches unknown keys, bad types, enums, and emits non
     bad.errors.some((e) => e.includes("plugins.allowToolCallHook") && e.includes('did you mean "plugins.allowToolCallHooks"')),
     `Expected typo suggestion in: ${bad.errors.join("; ")}`,
   );
+  assert(
+    bad.errors.some((e) => e.includes("skills.enable") && e.includes('did you mean "skills.enabled"')),
+    `Expected typo suggestion in: ${bad.errors.join("; ")}`,
+  );
+  assert(bad.errors.some((e) => e.includes("skills.maxDescriptionChars")));
+  assert(bad.errors.some((e) => e.includes("skills.maxSupportFiles")));
+  assert(bad.errors.some((e) => e.includes("skills.paths[0]")));
   assert(bad.errors.some((e) => e.includes("http.port")));
   assert(bad.warnings.some((w) => w.includes("allowedHosts")));
 
@@ -87,6 +106,7 @@ test("validateConfigObject catches unknown keys, bad types, enums, and emits non
     $schema: "./pi-mcp.config.schema.json",
     cwd: "/workspace",
     bash: { shellPath: "/bin/bash", commandPrefix: "", exposeSessionEnvironment: true },
+    skills: { enabled: true, includeDefaultPaths: true, includeProjectSkills: false, paths: ["./my-skills"], maxSupportFiles: 0 },
     http: { host: "0.0.0.0", port: 3000, allowedHosts: ["example.com"] },
   });
   assert.equal(good.valid, true, good.errors.join("; "));

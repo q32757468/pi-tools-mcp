@@ -63,6 +63,13 @@ export {
   createReadToolDefinition,
 } from "./read.js";
 export {
+  type SkillToolDetails,
+  type SkillToolInput,
+  type SkillToolOptions,
+  createSkillTool,
+  createSkillToolDefinition,
+} from "./skill.js";
+export {
   createSyntheticSourceInfo,
   defineTool,
   wrapToolDefinition,
@@ -93,6 +100,7 @@ export const allToolNames = new Set([
   "grep",
   "find",
   "ls",
+  "skill",
 ]);
 
 export function createCodingTools(cwd: string) {

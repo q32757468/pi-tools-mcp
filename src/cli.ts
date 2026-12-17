@@ -13,6 +13,7 @@ import {
 import { runStdioServer, startHttpServer } from "./mcp-server.js";
 import { PluginManager } from "./plugin-manager.js";
 import { PiToolRuntime } from "./runtime.js";
+import { resolvePath } from "./utils/path-utils.js";
 
 interface ParsedArgs {
   command: string;
@@ -20,6 +21,7 @@ interface ParsedArgs {
   configPath?: string;
   cwd?: string;
   pluginsDir?: string;
+  skillPaths: string[];
   http: boolean;
   stdio: boolean;
   httpHost?: string;
@@ -54,6 +56,7 @@ Server Options:
   -c, --config <path>       Path to config JSON (or set PI_MCP_CONFIG)
       --cwd <path>          Working directory for tools (or set PI_MCP_CWD)
       --plugins-dir <path>  Plugins directory (default: ~/.pi-tools-mcp/plugins, or PI_MCP_PLUGINS_DIR)
+      --skill <path>        Additional skill file or directory (repeatable)
       --http                Run Streamable HTTP transport instead of stdio
       --stdio               Run stdio transport (default)
       --host <host>         HTTP bind hostname (default: 127.0.0.1)
@@ -94,6 +97,7 @@ function parseCliArgs(argv: string[]): ParsedArgs {
   const result: ParsedArgs = {
     command: "serve",
     positionals: [],
+    skillPaths: [],
     http: false,
     stdio: false,
     link: false,
@@ -107,10 +111,18 @@ function parseCliArgs(argv: string[]): ParsedArgs {
 
   const takeValue = (index: number, flag: string): { value: string; nextIndex: number } => {
     const val = argv[index + 1];
-    if (!val || val.startsWith("-")) {
+    if (!val || !val.trim() || val.startsWith("-")) {
       throw new Error(`Missing value for ${flag}`);
     }
-    return { value: val, nextIndex: index + 1 };
+    return { value: val.trim(), nextIndex: index + 1 };
+  };
+
+  const takeInlineValue = (arg: string, flag: string): string => {
+    const value = arg.slice(flag.length + 1).trim();
+    if (!value) {
+      throw new Error(`Missing value for ${flag}`);
+    }
+    return value;
   };
 
   for (let i = 0; i < argv.length; i++) {
@@ -124,19 +136,25 @@ function parseCliArgs(argv: string[]): ParsedArgs {
       result.configPath = taken.value;
       i = taken.nextIndex;
     } else if (arg.startsWith("--config=")) {
-      result.configPath = arg.slice("--config=".length);
+      result.configPath = takeInlineValue(arg, "--config");
     } else if (arg === "--cwd") {
       const taken = takeValue(i, arg);
       result.cwd = taken.value;
       i = taken.nextIndex;
     } else if (arg.startsWith("--cwd=")) {
-      result.cwd = arg.slice("--cwd=".length);
+      result.cwd = takeInlineValue(arg, "--cwd");
     } else if (arg === "--plugins-dir") {
       const taken = takeValue(i, arg);
       result.pluginsDir = taken.value;
       i = taken.nextIndex;
     } else if (arg.startsWith("--plugins-dir=")) {
-      result.pluginsDir = arg.slice("--plugins-dir=".length);
+      result.pluginsDir = takeInlineValue(arg, "--plugins-dir");
+    } else if (arg === "--skill") {
+      const taken = takeValue(i, arg);
+      result.skillPaths.push(resolvePath(taken.value, process.cwd(), { trim: true }));
+      i = taken.nextIndex;
+    } else if (arg.startsWith("--skill=")) {
+      result.skillPaths.push(resolvePath(takeInlineValue(arg, "--skill"), process.cwd(), { trim: true }));
     } else if (arg === "--http") {
       result.http = true;
     } else if (arg === "--stdio") {
@@ -306,9 +324,11 @@ async function main(): Promise<void> {
   if (args.command === "list") {
     const pm = new PluginManager(config.cwd, config.pluginsDir);
     const listing = pm.list();
-    const runtime = new PiToolRuntime(config);
+    const runtime = new PiToolRuntime(config, { cliSkillPaths: args.skillPaths });
     await runtime.initialize();
     const tools = runtime.listToolSummary();
+    const skills = runtime.getLoadedSkills();
+    const diagnostics = runtime.getDiagnostics();
     await runtime.dispose();
 
     process.stdout.write(`Plugins directory: ${listing.pluginsDir}\n`);
@@ -336,6 +356,25 @@ async function main(): Promise<void> {
     for (const tool of tools) {
       process.stdout.write(`  - ${tool.name} [${tool.isBuiltin ? "builtin" : `plugin:${tool.source}`}]\n`);
     }
+
+    process.stdout.write("\nDiscovered skills:\n");
+    if (!config.skills.enabled) {
+      process.stdout.write("  (disabled by config)\n");
+    } else if (skills.length === 0) {
+      process.stdout.write("  (none)\n");
+    } else {
+      for (const skill of skills) {
+        const scopeLabel = skill.sourceInfo.scope ?? "path";
+        const hiddenTag = skill.disableModelInvocation ? ", hidden-from-model" : "";
+        process.stdout.write(`  - ${skill.name} [${scopeLabel}${hiddenTag}] (${skill.filePath})\n`);
+      }
+    }
+    if (diagnostics.skillDiagnostics.length > 0) {
+      process.stdout.write("\nSkill diagnostics:\n");
+      for (const diag of diagnostics.skillDiagnostics) {
+        process.stdout.write(`  - [${diag.type}] ${diag.path}: ${diag.message}\n`);
+      }
+    }
     return;
   }
 
@@ -344,7 +383,7 @@ async function main(): Promise<void> {
     throw new Error("Cannot combine --http and --stdio");
   }
 
-  const runtime = new PiToolRuntime(config);
+  const runtime = new PiToolRuntime(config, { cliSkillPaths: args.skillPaths });
   await runtime.initialize();
 
   if (args.http) {

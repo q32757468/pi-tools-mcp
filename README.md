@@ -1,11 +1,12 @@
 # pi-tools-mcp
 
-An MCP (Model Context Protocol) server providing Pi Agent's 8 built-in coding tools and compatible tool-plugin ecosystem in a lightweight, self-contained runtime (no heavy LLM SDK or TUI runtime dependencies).
+An MCP (Model Context Protocol) server providing Pi Agent's 8 built-in coding tools, Pi Agent Skills loader (`skill`), and compatible tool-plugin ecosystem in a lightweight, self-contained runtime (no heavy LLM SDK or TUI runtime dependencies).
 
 ## Features
 
-- **8 Built-in Pi Tools** (all enabled, matching Pi's native schemas):
-  - `read`, `write`, `edit`, `bash`, `powershell`, `grep`, `find`, `ls`
+- **9 Built-in Pi Tools** (all enabled by default):
+  - `read`, `write`, `edit`, `bash`, `powershell`, `grep`, `find`, `ls`, `skill`
+  - `skill` implements Pi's official Agent Skills (`SKILL.md`) discovery across `<cwd>/.pi/skills`, `<cwd>/.agents/skills` (walking ancestors up to git root), `~/.pi/agent/skills` (or `$PI_CODING_AGENT_DIR/skills`), `~/.agents/skills`, and configured `skills.paths` / `--skill` flags, embedding `<available_skills>` in the tool description and loading full instructions + supporting file lists on demand.
 - **Config-Driven Model & Context Dependencies (`pi-mcp.config.json`)**:
   - Configurable `contextWindow`, `maxTokens`, `thinkingLevel`, `supportsImages`, `simulatedUsedTokens`, `imageResize` (`autoResize`, `maxWidth`, `maxHeight`, `maxBytes`, `jpegQuality`), `bash` (`shellPath`, `commandPrefix`, `exposeSessionEnvironment`), and `outputLimits` (`maxLines`, `maxBytes`).
 - **Pi Community Tool Plugin Ecosystem**:
@@ -201,6 +202,12 @@ Lookup order: `--config` / `PI_MCP_CONFIG` → `./pi-mcp.config.json` → `~/.pi
 | `plugins.allowToolOverrides` | `boolean` | `true` | Allow plugins to override built-in tools |
 | `plugins.includeInactiveExtensionTools` | `boolean` | `true` | Expose `defaultActive: false` tools |
 | `plugins.additionalExtensionPaths` | `string[]` | `[]` | Extra extension paths beyond `pluginsDir` |
+| `skills.enabled` | `boolean` | `true` | Enable the built-in `skill` tool |
+| `skills.includeDefaultPaths` | `boolean` | `true` | Scan Pi's default project/user skill locations |
+| `skills.includeProjectSkills` | `boolean` | `true` | Scan project-local `.pi/skills` & ancestor `.agents/skills` |
+| `skills.paths` | `string[]` | `[]` | Additional skill directories or markdown files |
+| `skills.maxDescriptionChars` | `integer >= 1` | `8000` | Max chars for `<available_skills>` embedded in `skill` tool description |
+| `skills.maxSupportFiles` | `integer >= 0` | `50` | Max supporting files listed in `<skill_files>` (`0` disables) |
 | `http.host` | `string` | `"127.0.0.1"` | Overridden by `--host` |
 | `http.port` | `integer (1-65535)` | `3000` | Overridden by `--port` |
 | `http.path` | `string` | `"/mcp"` | Overridden by `--path` |

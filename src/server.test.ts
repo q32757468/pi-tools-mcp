@@ -59,7 +59,7 @@ describe("pi-tools-mcp", () => {
     }
   });
 
-  it("exposes all 8 built-in tools and executes write, read, edit, ls, bash, and image read with configured context", async () => {
+  it("exposes all 9 built-in tools and executes write, read, edit, ls, bash, and image read with configured context", async () => {
     const workspace = createTempDir("pi-mcp-ws-");
     const pluginsDir = createTempDir("pi-mcp-plugins-");
     cleanupPaths.push(workspace, pluginsDir);
@@ -83,7 +83,7 @@ describe("pi-tools-mcp", () => {
     try {
       const tools = runtime.listMcpTools();
       const names = tools.map((t) => t.name).sort();
-      assert.deepEqual(names, ["bash", "edit", "find", "grep", "ls", "powershell", "read", "write"]);
+      assert.deepEqual(names, ["bash", "edit", "find", "grep", "ls", "powershell", "read", "skill", "write"]);
 
       // Verify bash exposes object outputSchema and read omits union outputSchema for MCP compatibility
       const bashTool = tools.find((t) => t.name === "bash");
