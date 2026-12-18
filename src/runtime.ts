@@ -1,5 +1,4 @@
 import { randomUUID } from "node:crypto";
-import { mkdirSync } from "node:fs";
 import type { CallToolResult, Tool as McpTool } from "@modelcontextprotocol/sdk/types.js";
 import { ErrorCode, McpError } from "@modelcontextprotocol/sdk/types.js";
 import { runToolCall } from "./compat/pi-agent-core.js";
@@ -184,8 +183,6 @@ export class PiToolRuntime {
     if (this.initialized) {
       return;
     }
-
-    mkdirSync(this.config.pluginsDir, { recursive: true });
 
     const extensionsResult = await loadToolExtensions({
       cwd: this.config.cwd,

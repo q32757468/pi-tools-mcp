@@ -1446,4 +1446,76 @@ export default function (pi: ExtensionAPI) {
       await authRuntime.dispose();
     }
   });
+
+  it("creates pluginsDir only on demand during plugin write operations", async () => {
+    const workspace = createTempDir("pi-mcp-ondemand-ws-");
+    const scratchParent = createTempDir("pi-mcp-ondemand-parent-");
+    cleanupPaths.push(workspace, scratchParent);
+
+    const missingPluginsDir = path.join(scratchParent, "nested", "plugins");
+    assert.equal(existsSync(missingPluginsDir), false);
+
+    // 1. Runtime initialization with non-existent pluginsDir does not create it
+    const cfg = createDefaultConfig(PROJECT_ROOT);
+    cfg.cwd = workspace;
+    cfg.pluginsDir = missingPluginsDir;
+    const runtime = new PiToolRuntime(cfg);
+    await runtime.initialize();
+    try {
+      assert.equal(existsSync(missingPluginsDir), false);
+      assert.ok(runtime.listMcpTools().some((t) => t.name === "read"));
+    } finally {
+      await runtime.dispose();
+    }
+
+    // 2. PluginManager read/no-op/failed-install paths do not create pluginsDir
+    const pm = new PluginManager(workspace, missingPluginsDir);
+    assert.equal(existsSync(missingPluginsDir), false);
+    assert.deepEqual(pm.list(), {
+      pluginsDir: missingPluginsDir,
+      packages: [],
+      localExtensions: [],
+    });
+    assert.equal(await pm.remove("nonexistent-plugin"), false);
+    await pm.update();
+    assert.equal(existsSync(missingPluginsDir), false);
+
+    const invalidFile = path.join(workspace, "not-an-extension.txt");
+    writeFileSync(invalidFile, "plain text", "utf-8");
+    await assert.rejects(() => pm.install(invalidFile), /must end with \.ts, \.js, or \.mjs/);
+    assert.equal(existsSync(missingPluginsDir), false);
+
+    // 3. CLI `list` with non-existent --plugins-dir does not create it
+    const cliPath = path.join(PROJECT_ROOT, "dist", "cli.js");
+    const listOut = await execFileAsync(process.execPath, [
+      cliPath,
+      "list",
+      "--cwd",
+      workspace,
+      "--plugins-dir",
+      missingPluginsDir,
+    ]);
+    assert.match(listOut.stdout, /Local extensions/);
+    assert.equal(existsSync(missingPluginsDir), false);
+
+    // 4. Actual write via install creates pluginsDir on demand
+    const validExt = path.join(workspace, "on-demand-ext.ts");
+    writeFileSync(
+      validExt,
+      `import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+export default function (_pi: ExtensionAPI) {}
+`,
+      "utf-8",
+    );
+    const installed = await pm.install(validExt);
+    assert.equal(installed.kind, "local-copy");
+    assert.equal(existsSync(path.join(missingPluginsDir, "extensions", "on-demand-ext.ts")), true);
+
+    // 5. Link install also creates pluginsDir on demand when writing settings.json
+    const linkPluginsDir = path.join(scratchParent, "nested-link", "plugins");
+    const pmLink = new PluginManager(workspace, linkPluginsDir);
+    assert.equal(existsSync(linkPluginsDir), false);
+    await pmLink.install(validExt, { link: true });
+    assert.equal(existsSync(path.join(linkPluginsDir, "settings.json")), true);
+  });
 });

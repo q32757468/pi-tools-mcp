@@ -1,6 +1,2 @@
 node_modules/
 dist/
-plugins/npm/
-plugins/git/
-plugins/tmp/
-plugins/settings.json

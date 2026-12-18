@@ -131,7 +131,6 @@ export class PluginManager {
   constructor(cwd: string, pluginsDir: string) {
     this.cwd = path.resolve(cwd);
     this.pluginsDir = path.resolve(pluginsDir);
-    mkdirSync(this.pluginsDir, { recursive: true });
   }
 
   getExtensionsDir(): string {
@@ -232,8 +231,6 @@ export class PluginManager {
     }
 
     const extensionsDir = this.getExtensionsDir();
-    mkdirSync(extensionsDir, { recursive: true });
-
     const sourceStats = statSync(resolvedSource);
     const baseName = path.basename(resolvedSource);
     const targetPath = path.join(extensionsDir, baseName);
@@ -250,6 +247,7 @@ export class PluginManager {
       if (!baseName.endsWith(".ts") && !baseName.endsWith(".js") && !baseName.endsWith(".mjs")) {
         throw new Error(`Extension file must end with .ts, .js, or .mjs: ${resolvedSource}`);
       }
+      mkdirSync(extensionsDir, { recursive: true });
       cpSync(resolvedSource, targetPath, { force: true });
       return {
         kind: "local-copy",
@@ -261,6 +259,8 @@ export class PluginManager {
     if (!sourceStats.isDirectory()) {
       throw new Error(`Unsupported plugin source type: ${resolvedSource}`);
     }
+
+    mkdirSync(extensionsDir, { recursive: true });
 
     if (existsSync(targetPath)) {
       rmSync(targetPath, { recursive: true, force: true });
