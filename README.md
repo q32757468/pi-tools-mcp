@@ -183,8 +183,8 @@ Lookup order: `--config` / `PI_MCP_CONFIG` → `./pi-mcp.config.json` → `~/.pi
 | `modelContext.provider` | `string` | `"configured"` | Exposed via `ctx.model.provider` / `PI_PROVIDER` |
 | `modelContext.modelId` | `string` | `"configured-default"` | Exposed via `ctx.model.id` / `PI_MODEL` |
 | `modelContext.modelName` | `string` | `"Configured Model"` | Exposed via `ctx.model.name` |
-| `modelContext.contextWindow` | `integer >= 1` | `200000` | Exposed via `ctx.model.contextWindow` |
-| `modelContext.maxTokens` | `integer >= 1` | `16384` | Exposed via `ctx.model.maxTokens` |
+| `modelContext.contextWindow` | `integer >= 1` | `1000000` | Exposed via `ctx.model.contextWindow` |
+| `modelContext.maxTokens` | `integer >= 1` | `65536` | Exposed via `ctx.model.maxTokens` |
 | `modelContext.thinkingLevel` | `enum` | `"medium"` | `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max` |
 | `modelContext.supportsImages` | `boolean` | `true` | Enables image input handling |
 | `modelContext.simulatedUsedTokens` | `integer >= 0` | `0` | Reported by `ctx.getContextUsage()` |

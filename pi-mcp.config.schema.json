@@ -42,13 +42,13 @@
         "contextWindow": {
           "type": "integer",
           "minimum": 1,
-          "default": 200000,
+          "default": 1000000,
           "description": "Context window size in tokens exposed via ctx.model.contextWindow & ctx.getContextUsage()."
         },
         "maxTokens": {
           "type": "integer",
           "minimum": 1,
-          "default": 16384,
+          "default": 65536,
           "description": "Max output tokens exposed via ctx.model.maxTokens."
         },
         "thinkingLevel": {

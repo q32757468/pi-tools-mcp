@@ -35,6 +35,8 @@ test("CONFIG_JSON_SCHEMA describes all top-level and optional config keys", () =
   assert("bearerTokens" in props.http.properties.auth.properties);
   assert("apiKeys" in props.http.properties.auth.properties);
   assert("basic" in props.http.properties.auth.properties);
+  assert.equal(props.modelContext.properties.contextWindow.default, 1_000_000);
+  assert.equal(props.modelContext.properties.maxTokens.default, 65_536);
 });
 
 test("writeDefaultConfigFile protects existing files unless force is true", () => {
@@ -54,6 +56,9 @@ test("writeDefaultConfigFile protects existing files unless force is true", () =
     const parsed = JSON.parse(readFileSync(target, "utf-8")) as Record<string, unknown>;
     assert.equal(parsed.$schema, CONFIG_SCHEMA_URL);
     assert.equal(parsed.pluginsDir, "~/.pi-tools-mcp/plugins");
+    const modelContext = parsed.modelContext as Record<string, unknown>;
+    assert.equal(modelContext.contextWindow, 1_000_000);
+    assert.equal(modelContext.maxTokens, 65_536);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

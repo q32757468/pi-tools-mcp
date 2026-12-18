@@ -266,8 +266,8 @@ export function createDefaultConfig(baseDir?: string): PiMcpConfig {
       provider: "configured",
       modelId: "configured-default",
       modelName: "Configured Model",
-      contextWindow: 200_000,
-      maxTokens: 16_384,
+      contextWindow: 1_000_000,
+      maxTokens: 65_536,
       thinkingLevel: "medium",
       supportsImages: true,
       simulatedUsedTokens: 0,
@@ -1062,13 +1062,13 @@ export const CONFIG_JSON_SCHEMA = {
         contextWindow: {
           type: "integer",
           minimum: 1,
-          default: 200000,
+          default: 1000000,
           description: "Context window size in tokens exposed via ctx.model.contextWindow & ctx.getContextUsage().",
         },
         maxTokens: {
           type: "integer",
           minimum: 1,
-          default: 16384,
+          default: 65536,
           description: "Max output tokens exposed via ctx.model.maxTokens.",
         },
         thinkingLevel: {
