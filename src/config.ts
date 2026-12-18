@@ -845,11 +845,6 @@ export function resolveConfigFilePath(explicitPath?: string): string | undefined
     return userDefault;
   }
 
-  const projectDefault = path.resolve(PROJECT_ROOT, "pi-mcp.config.json");
-  if (existsSync(projectDefault)) {
-    return projectDefault;
-  }
-
   return undefined;
 }
 

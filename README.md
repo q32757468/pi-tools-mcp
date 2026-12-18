@@ -10,7 +10,7 @@ An MCP (Model Context Protocol) server providing Pi Agent's 8 built-in coding to
 - **Config-Driven Model & Context Dependencies (`pi-mcp.config.json`)**:
   - Configurable `contextWindow`, `maxTokens`, `thinkingLevel`, `supportsImages`, `simulatedUsedTokens`, `imageResize` (`autoResize`, `maxWidth`, `maxHeight`, `maxBytes`, `jpegQuality`), `bash` (`shellPath`, `commandPrefix`, `exposeSessionEnvironment`), and `outputLimits` (`maxLines`, `maxBytes`).
 - **Pi Community Tool Plugin Ecosystem**:
-  - Isolated in a designated plugins directory (`pluginsDir`, default `~/.pi-tools-mcp/plugins`, so plugins persist across `npx` runs; this repo's local [`pi-mcp.config.json`](./pi-mcp.config.json) sets `./plugins` for local development).
+  - Isolated in a designated plugins directory (`pluginsDir`, default `~/.pi-tools-mcp/plugins`, so plugins persist across `npx` runs; configurable via `pi-mcp.config.json`, `PI_MCP_PLUGINS_DIR`, or `--plugins-dir`).
   - Supports both modern `@earendil-works/pi-*` (`typebox`) and legacy `@mariozechner/pi-*` (`@sinclair/typebox`) community tool extensions via a lightweight `jiti` loader & compatibility aliases.
   - Preserves tool-relevant extension lifecycle (`session_start`, `session_shutdown`, `tool_call`, `tool_result`, `pi.exec`, `pi.events`, `ctx.executeTool`, and built-in tool overrides) while safely ignoring non-tool features (TUI renderers, commands, shortcuts, skills, prompts, providers).
   - Includes CLI subcommands (`install`, `remove`, `update`, `list`) to manage plugins inside `pluginsDir`.
@@ -124,7 +124,7 @@ When OAuth is enabled, the server exposes `GET /.well-known/oauth-protected-reso
 
 ## Manage Community Tool Plugins
 
-Plugins are stored under the configured `pluginsDir` (default `~/.pi-tools-mcp/plugins`; `./plugins` when using this repo's local [`pi-mcp.config.json`](./pi-mcp.config.json)):
+Plugins are stored under the configured `pluginsDir` (default `~/.pi-tools-mcp/plugins`):
 
 ```bash
 # Install an npm Pi package into pluginsDir/npm and pluginsDir/settings.json
@@ -153,7 +153,7 @@ node dist/cli.js remove npm:@example/pi-tools
 
 ## Configuration (`pi-mcp.config.json`)
 
-See [`pi-mcp.config.json`](./pi-mcp.config.json) for a full example, or inspect/manage config via CLI:
+Generate a starter config or inspect/manage config via CLI (see also [`pi-mcp.config.schema.json`](./pi-mcp.config.schema.json)):
 
 ```bash
 # Generate default config (refuses to overwrite unless --force is passed)
