@@ -10,6 +10,12 @@
       "type": "string",
       "description": "Optional JSON Schema reference for editor validation and autocomplete."
     },
+    "serverName": {
+      "type": "string",
+      "minLength": 1,
+      "default": "pi-tools-mcp",
+      "description": "MCP server name exposed in serverInfo, /health, and HTTP auth metadata. Overridden by --server-name."
+    },
     "cwd": {
       "type": "string",
       "description": "Default workspace directory for built-in tools and extension ctx.cwd. Overridden by --cwd or PI_MCP_CWD. Defaults to process.cwd()."

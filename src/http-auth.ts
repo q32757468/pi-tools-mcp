@@ -2,6 +2,7 @@ import { createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from
 import type { Express, NextFunction, Request, Response } from "express";
 import type { AuthInfo } from "@modelcontextprotocol/sdk/server/auth/types.js";
 import {
+  DEFAULT_SERVER_NAME,
   HTTP_HEADER_NAME_REGEX,
   type HttpAuthConfig,
   type HttpServerConfig,
@@ -9,6 +10,7 @@ import {
   isSafeLiteralUrlPath,
   MIN_HMAC_SIGNING_SECRET_BYTES,
   normalizeHttpPublicUrl,
+  normalizeServerName,
   type OAuthClientConfig,
   summarizeHttpAuthMethods,
 } from "./config.js";
@@ -366,7 +368,12 @@ function escapeHeaderQuotedValue(value: string): string {
 }
 
 /** Creates an HTTP multi-auth & built-in OAuth 2.0 client_credentials controller for startHttpServer. */
-export function createHttpAuthController(httpConfig: HttpServerConfig): HttpAuthController {
+export function createHttpAuthController(
+  httpConfig: HttpServerConfig,
+  serverName = DEFAULT_SERVER_NAME,
+): HttpAuthController {
+  const resolvedServerName = normalizeServerName(serverName, "serverName");
+  const quotedRealm = escapeHeaderQuotedValue(resolvedServerName);
   const rawAuthConfig = httpConfig.auth;
   const normalizedPublicUrl = rawAuthConfig?.publicUrl
     ? normalizeHttpPublicUrl(rawAuthConfig.publicUrl, "http.auth.publicUrl")
@@ -584,7 +591,7 @@ export function createHttpAuthController(httpConfig: HttpServerConfig): HttpAuth
 
     const urls = resolveServerUrls(req, httpConfig, authConfig, fallbackBaseUrlGetter);
     if (oauthEnabled || bearerTokens.length > 0) {
-      const parts = [`Bearer realm="pi-tools-mcp"`];
+      const parts = [`Bearer realm="${quotedRealm}"`];
       if (result.hadCredentials) {
         parts.push(`error="invalid_token"`, `error_description="${escapeHeaderQuotedValue(result.reason)}"`);
       }
@@ -594,7 +601,7 @@ export function createHttpAuthController(httpConfig: HttpServerConfig): HttpAuth
       res.append("WWW-Authenticate", parts.join(", "));
     }
     if (basicUsers.length > 0) {
-      res.append("WWW-Authenticate", 'Basic realm="pi-tools-mcp"');
+      res.append("WWW-Authenticate", `Basic realm="${quotedRealm}"`);
     }
 
     res.status(401).json({
@@ -634,7 +641,7 @@ export function createHttpAuthController(httpConfig: HttpServerConfig): HttpAuth
           resource: urls.resourceUrl,
           authorization_servers: [urls.issuerUrl],
           bearer_methods_supported: ["header"],
-          resource_name: "pi-tools-mcp",
+          resource_name: resolvedServerName,
         });
       });
     }
@@ -735,7 +742,7 @@ export function createHttpAuthController(httpConfig: HttpServerConfig): HttpAuth
               tryDecodeUriComponent(basicCreds.password),
             );
           if (!matchedClient) {
-            res.setHeader("WWW-Authenticate", 'Basic realm="pi-tools-mcp"');
+            res.setHeader("WWW-Authenticate", `Basic realm="${quotedRealm}"`);
             sendOAuthError(res, 401, "invalid_client", "Invalid client_id or client_secret");
             return;
           }
@@ -746,7 +753,7 @@ export function createHttpAuthController(httpConfig: HttpServerConfig): HttpAuth
             return;
           }
         } else {
-          res.setHeader("WWW-Authenticate", 'Basic realm="pi-tools-mcp"');
+          res.setHeader("WWW-Authenticate", `Basic realm="${quotedRealm}"`);
           sendOAuthError(
             res,
             401,

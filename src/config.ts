@@ -27,6 +27,9 @@ function readPackageVersion(): string {
 /** Package version read dynamically from package.json. */
 export const PACKAGE_VERSION = readPackageVersion();
 
+/** Default MCP server name advertised to clients when not configured. */
+export const DEFAULT_SERVER_NAME = "pi-tools-mcp";
+
 /** User-level persistent data directory (persists across npx runs). */
 export function getDefaultUserDataDir(): string {
   return path.join(homedir(), ".pi-tools-mcp");
@@ -199,6 +202,8 @@ export type PartialHttpAuthConfig = {
 };
 
 export interface PiMcpConfig {
+  /** MCP server name exposed to clients in serverInfo, /health, and HTTP auth metadata. */
+  serverName: string;
   /** Working directory for built-in tools and extension ctx.cwd. */
   cwd: string;
   /** Dedicated directory where community plugins (npm, git, extensions) are stored and loaded from. */
@@ -219,6 +224,7 @@ export interface PiMcpConfig {
 
 export type PartialPiMcpConfig = {
   $schema?: string;
+  serverName?: string;
   cwd?: string;
   pluginsDir?: string;
   modelContext?: Partial<Omit<ModelContextConfig, "imageResize">> & {
@@ -235,6 +241,7 @@ export type PartialPiMcpConfig = {
 
 export interface LoadConfigOptions {
   configPath?: string;
+  serverName?: string;
   cwd?: string;
   pluginsDir?: string;
   httpHost?: string;
@@ -260,6 +267,7 @@ const VALID_THINKING_LEVELS: ReadonlySet<ThinkingLevel> = new Set([
 
 export function createDefaultConfig(baseDir?: string): PiMcpConfig {
   return {
+    serverName: DEFAULT_SERVER_NAME,
     cwd: process.cwd(),
     pluginsDir: baseDir ? path.resolve(baseDir, "plugins") : getDefaultPluginsDir(),
     modelContext: {
@@ -336,6 +344,23 @@ export const HTTP_HEADER_NAME_REGEX = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
 
 /** Safe literal URL path characters (rejects Express route syntax like :param, *, ?, {}, (), +). */
 export const SAFE_LITERAL_URL_PATH_REGEX = /^\/[A-Za-z0-9._~/-]*$/;
+
+/** ASCII control characters disallowed in serverName (prevents HTTP header injection in realm). */
+const CONTROL_CHAR_REGEX = /[\x00-\x1f\x7f]/;
+
+export function normalizeServerName(raw: unknown, fieldPath = "serverName"): string {
+  if (typeof raw !== "string") {
+    throw new Error(`Invalid type for ${fieldPath}: expected string, got ${typeof raw}`);
+  }
+  if (CONTROL_CHAR_REGEX.test(raw)) {
+    throw new Error(`Invalid value for ${fieldPath}: must not contain control characters`);
+  }
+  const trimmed = raw.trim();
+  if (trimmed.length === 0) {
+    throw new Error(`Invalid value for ${fieldPath}: must be a non-empty string`);
+  }
+  return trimmed;
+}
 
 /** Minimum HS256 JWT signing key length in bytes (RFC 7518 Section 3.2). */
 export const MIN_HMAC_SIGNING_SECRET_BYTES = 32;
@@ -851,6 +876,13 @@ export function loadConfig(options: LoadConfigOptions = {}): LoadedConfig {
   const rawSkills = raw.skills ?? {};
   const rawHttp = raw.http ?? {};
 
+  const serverName =
+    options.serverName !== undefined
+      ? normalizeServerName(options.serverName, "--server-name")
+      : raw.serverName !== undefined
+        ? normalizeServerName(raw.serverName, "serverName")
+        : defaults.serverName;
+
   const configuredCwd = options.cwd ?? process.env.PI_MCP_CWD ?? raw.cwd;
   const resolvedCwd = configuredCwd
     ? resolveMaybeRelative(configuredCwd, options.cwd || process.env.PI_MCP_CWD ? process.cwd() : configBaseDir)
@@ -885,6 +917,7 @@ export function loadConfig(options: LoadConfigOptions = {}): LoadedConfig {
   const normalizedHttpPath = httpPath.startsWith("/") ? httpPath : `/${httpPath}`;
 
   const config: PiMcpConfig = {
+    serverName,
     cwd: resolvedCwd,
     pluginsDir: resolvedPluginsDir,
     modelContext: {
@@ -1026,6 +1059,13 @@ export const CONFIG_JSON_SCHEMA = {
     $schema: {
       type: "string",
       description: "Optional JSON Schema reference for editor validation and autocomplete.",
+    },
+    serverName: {
+      type: "string",
+      minLength: 1,
+      default: DEFAULT_SERVER_NAME,
+      description:
+        "MCP server name exposed in serverInfo, /health, and HTTP auth metadata. Overridden by --server-name.",
     },
     cwd: {
       type: "string",
@@ -1792,11 +1832,26 @@ export function validateConfigObject(parsed: unknown): ConfigValidationResult {
 
   checkUnknownKeys(
     parsed,
-    new Set(["$schema", "cwd", "pluginsDir", "modelContext", "bash", "outputLimits", "plugins", "skills", "http"]),
+    new Set([
+      "$schema",
+      "serverName",
+      "cwd",
+      "pluginsDir",
+      "modelContext",
+      "bash",
+      "outputLimits",
+      "plugins",
+      "skills",
+      "http",
+    ]),
     "",
     errors,
   );
   checkString(parsed, "$schema", "", errors);
+  checkString(parsed, "serverName", "", errors);
+  if (typeof parsed.serverName === "string" && CONTROL_CHAR_REGEX.test(parsed.serverName)) {
+    errors.push("Invalid value for serverName: must not contain control characters");
+  }
   checkString(parsed, "cwd", "", errors);
   checkString(parsed, "pluginsDir", "", errors);
 
@@ -1983,6 +2038,7 @@ export function writeDefaultConfigFile(targetPath: string, options: WriteDefault
   const defaults = createDefaultConfig();
   const serializable: PartialPiMcpConfig = {
     $schema: CONFIG_SCHEMA_URL,
+    serverName: defaults.serverName,
     pluginsDir: "~/.pi-tools-mcp/plugins",
     modelContext: defaults.modelContext,
     bash: {

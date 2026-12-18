@@ -11,7 +11,14 @@ import { ClientCredentialsProvider } from "@modelcontextprotocol/sdk/client/auth
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
-import { createDefaultConfig, getDefaultPluginsDir, loadConfig, PACKAGE_VERSION, PROJECT_ROOT } from "./config.js";
+import {
+  createDefaultConfig,
+  DEFAULT_SERVER_NAME,
+  getDefaultPluginsDir,
+  loadConfig,
+  PACKAGE_VERSION,
+  PROJECT_ROOT,
+} from "./config.js";
 import { SERVER_INFO, startHttpServer } from "./mcp-server.js";
 import { PluginManager } from "./plugin-manager.js";
 import { PiToolRuntime } from "./runtime.js";
@@ -656,6 +663,7 @@ export default function (pi: ExtensionAPI) {
   it("syncs package version and uses persistent default pluginsDir and cwd-based init-config for npx", async () => {
     const pkg = JSON.parse(readFileSync(path.join(PROJECT_ROOT, "package.json"), "utf-8")) as { version: string };
     assert.equal(PACKAGE_VERSION, pkg.version);
+    assert.equal(SERVER_INFO.name, DEFAULT_SERVER_NAME);
     assert.equal(SERVER_INFO.version, pkg.version);
 
     const cliPath = path.join(PROJECT_ROOT, "dist", "cli.js");
@@ -1266,10 +1274,176 @@ export default function (pi: ExtensionAPI) {
   it("prints CLI help covering discovered skills, config lookup scope, stdio behavior, and /health", async () => {
     const cliPath = path.join(PROJECT_ROOT, "dist", "cli.js");
     const { stdout } = await execFileAsync(process.execPath, [cliPath, "-h"]);
+    assert.match(stdout, /--server-name <name>/);
     assert.match(stdout, /discovered skills/);
     assert.match(stdout, /shell cwd, not --cwd/);
     assert.match(stdout, /blocks waiting for JSON-RPC on stdin/);
     assert.match(stdout, /GET \/health/);
     assert.match(stdout, /protectHealth=true/);
+  });
+
+  it("supports configurable serverName across config, CLI --server-name, stdio, HTTP /health, and auth metadata", async () => {
+    const workspace = createTempDir("pi-mcp-name-ws-");
+    const pluginsDir = createTempDir("pi-mcp-name-plugins-");
+    cleanupPaths.push(workspace, pluginsDir);
+
+    const configFile = path.join(workspace, "pi-mcp.config.json");
+    writeFileSync(
+      configFile,
+      JSON.stringify({
+        serverName: "config-custom-mcp",
+        cwd: workspace,
+        pluginsDir,
+      }),
+      "utf-8",
+    );
+
+    const cliPath = path.join(PROJECT_ROOT, "dist", "cli.js");
+
+    // 1. config show reflects config file serverName and --server-name override
+    const showFromCfg = await execFileAsync(process.execPath, [cliPath, "config", "show", "--config", configFile]);
+    assert.equal(
+      (JSON.parse(showFromCfg.stdout) as { config: { serverName: string } }).config.serverName,
+      "config-custom-mcp",
+    );
+
+    const showFromCli = await execFileAsync(process.execPath, [
+      cliPath,
+      "config",
+      "show",
+      "--config",
+      configFile,
+      "--server-name",
+      "cli-override-mcp",
+    ]);
+    assert.equal(
+      (JSON.parse(showFromCli.stdout) as { config: { serverName: string } }).config.serverName,
+      "cli-override-mcp",
+    );
+
+    // 2. stdio MCP handshake uses configured serverName
+    const stdioTransport = new StdioClientTransport({
+      command: process.execPath,
+      args: [cliPath, "--config", configFile],
+      stderr: "pipe",
+    });
+    const stdioClient = new Client({ name: "name-stdio-client", version: "1.0.0" });
+    await stdioClient.connect(stdioTransport);
+    try {
+      assert.equal(stdioClient.getServerVersion()?.name, "config-custom-mcp");
+      assert.equal(stdioClient.getServerVersion()?.version, PACKAGE_VERSION);
+    } finally {
+      await stdioClient.close();
+    }
+
+    // 3. CLI --http with --server-name= override uses overridden name in MCP handshake and /health
+    const httpPort = await getFreePort();
+    const child = spawn(
+      process.execPath,
+      [
+        cliPath,
+        "--http",
+        "--host",
+        "127.0.0.1",
+        "--port",
+        String(httpPort),
+        "--config",
+        configFile,
+        "--server-name=cli-http-mcp",
+      ],
+      { stdio: ["ignore", "pipe", "pipe"] },
+    );
+    let cliStderr = "";
+    child.stderr?.on("data", (chunk) => {
+      cliStderr += chunk.toString();
+    });
+    try {
+      const origin = `http://127.0.0.1:${httpPort}`;
+      let ready = false;
+      for (let i = 0; i < 40; i++) {
+        if (child.exitCode !== null) {
+          throw new Error(`CLI HTTP server exited early (${child.exitCode}): ${cliStderr}`);
+        }
+        try {
+          const resp = await fetch(`${origin}/health`);
+          if (resp.ok) {
+            const body = (await resp.json()) as { server?: { name: string; version: string } };
+            assert.equal(body.server?.name, "cli-http-mcp");
+            assert.equal(body.server?.version, PACKAGE_VERSION);
+            ready = true;
+            break;
+          }
+        } catch {
+          // retry
+        }
+        await new Promise((r) => setTimeout(r, 100));
+      }
+      assert.equal(ready, true, `CLI HTTP server failed to become ready: ${cliStderr}`);
+      assert.match(cliStderr, /serverName=cli-http-mcp/);
+
+      const httpClient = new Client({ name: "name-http-client", version: "1.0.0" });
+      await httpClient.connect(new StreamableHTTPClientTransport(new URL(`${origin}/mcp`)));
+      try {
+        assert.equal(httpClient.getServerVersion()?.name, "cli-http-mcp");
+        assert.equal(httpClient.getServerVersion()?.version, PACKAGE_VERSION);
+      } finally {
+        await httpClient.close();
+      }
+    } finally {
+      child.kill("SIGTERM");
+      await new Promise<void>((resolve) => {
+        if (child.exitCode !== null) {
+          resolve();
+          return;
+        }
+        child.once("exit", () => resolve());
+      });
+    }
+
+    // 4. HTTP auth propagates custom serverName (with quote escaping) to WWW-Authenticate realm and OAuth resource_name
+    const authCfg = createDefaultConfig(workspace);
+    authCfg.cwd = workspace;
+    authCfg.pluginsDir = pluginsDir;
+    authCfg.serverName = 'custom-"quoted"-mcp';
+    const authRuntime = new PiToolRuntime(authCfg);
+    await authRuntime.initialize();
+    const authServer = await startHttpServer(authRuntime, {
+      host: "127.0.0.1",
+      port: 0,
+      path: "/mcp",
+      stateless: true,
+      auth: {
+        protectHealth: false,
+        oauth: {
+          enabled: true,
+          tokenEndpointPath: "/oauth/token",
+          tokenTtlSeconds: 60,
+          signingSecret: "test-hmac-signing-secret-at-least-32-bytes",
+          clients: [{ clientId: "c1", clientSecret: "s1" }],
+        },
+        bearerTokens: [],
+        basic: [{ username: "u1", password: "p1" }],
+      },
+    });
+    try {
+      const origin = new URL(authServer.url).origin;
+      const unauth = await fetch(authServer.url, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: {} }),
+      });
+      assert.equal(unauth.status, 401);
+      const wwwAuth = unauth.headers.get("www-authenticate") ?? "";
+      assert.ok(wwwAuth.includes('Bearer realm="custom-\\"quoted\\"-mcp"'), `Unexpected WWW-Authenticate: ${wwwAuth}`);
+      assert.ok(wwwAuth.includes('Basic realm="custom-\\"quoted\\"-mcp"'), `Unexpected WWW-Authenticate: ${wwwAuth}`);
+
+      const prmRes = await fetch(`${origin}/.well-known/oauth-protected-resource/mcp`);
+      assert.equal(prmRes.status, 200);
+      const prmJson = (await prmRes.json()) as { resource_name?: string };
+      assert.equal(prmJson.resource_name, 'custom-"quoted"-mcp');
+    } finally {
+      await authServer.close();
+      await authRuntime.dispose();
+    }
   });
 });

@@ -1,4 +1,5 @@
 {
+  "serverName": "pi-tools-mcp",
   "pluginsDir": "./plugins",
   "modelContext": {
     "provider": "configured",

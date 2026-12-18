@@ -6,6 +6,7 @@ import { test } from "node:test";
 import {
   CONFIG_JSON_SCHEMA,
   CONFIG_SCHEMA_URL,
+  DEFAULT_SERVER_NAME,
   loadConfig,
   redactConfigForDisplay,
   validateConfigFile,
@@ -18,9 +19,21 @@ test("CONFIG_JSON_SCHEMA describes all top-level and optional config keys", () =
   assert.equal(CONFIG_JSON_SCHEMA.$id, CONFIG_SCHEMA_URL);
   assert.equal(CONFIG_JSON_SCHEMA.additionalProperties, false);
   const props = CONFIG_JSON_SCHEMA.properties;
-  for (const key of ["$schema", "cwd", "pluginsDir", "modelContext", "bash", "outputLimits", "plugins", "skills", "http"]) {
+  for (const key of [
+    "$schema",
+    "serverName",
+    "cwd",
+    "pluginsDir",
+    "modelContext",
+    "bash",
+    "outputLimits",
+    "plugins",
+    "skills",
+    "http",
+  ]) {
     assert(key in props, `Missing schema property: ${key}`);
   }
+  assert.equal(props.serverName.default, DEFAULT_SERVER_NAME);
   assert("enabled" in props.skills.properties);
   assert("includeDefaultPaths" in props.skills.properties);
   assert("includeProjectSkills" in props.skills.properties);
@@ -55,6 +68,7 @@ test("writeDefaultConfigFile protects existing files unless force is true", () =
     writeDefaultConfigFile(target, { force: true });
     const parsed = JSON.parse(readFileSync(target, "utf-8")) as Record<string, unknown>;
     assert.equal(parsed.$schema, CONFIG_SCHEMA_URL);
+    assert.equal(parsed.serverName, DEFAULT_SERVER_NAME);
     assert.equal(parsed.pluginsDir, "~/.pi-tools-mcp/plugins");
     const modelContext = parsed.modelContext as Record<string, unknown>;
     assert.equal(modelContext.contextWindow, 1_000_000);
@@ -67,6 +81,7 @@ test("writeDefaultConfigFile protects existing files unless force is true", () =
 test("validateConfigObject catches unknown keys, bad types, enums, and emits non-localhost warning", () => {
   const bad = validateConfigObject({
     unknownRoot: true,
+    serverName: "bad\nname",
     modelContext: {
       thinkingLevel: "ultra",
       contextWindow: -10,
@@ -90,6 +105,7 @@ test("validateConfigObject catches unknown keys, bad types, enums, and emits non
   });
   assert.equal(bad.valid, false);
   assert(bad.errors.some((e) => e.includes("unknownRoot")));
+  assert(bad.errors.some((e) => e.includes("serverName") && e.includes("control characters")));
   assert(bad.errors.some((e) => e.includes("modelContext.thinkingLevel")));
   assert(bad.errors.some((e) => e.includes("modelContext.contextWindow")));
   assert(bad.errors.some((e) => e.includes("modelContext.imageResize.jpegQuality")));
@@ -109,6 +125,7 @@ test("validateConfigObject catches unknown keys, bad types, enums, and emits non
 
   const good = validateConfigObject({
     $schema: "./pi-mcp.config.schema.json",
+    serverName: "custom-pi-mcp",
     cwd: "/workspace",
     bash: { shellPath: "/bin/bash", commandPrefix: "", exposeSessionEnvironment: true },
     skills: { enabled: true, includeDefaultPaths: true, includeProjectSkills: false, paths: ["./my-skills"], maxSupportFiles: 0 },
@@ -459,6 +476,34 @@ test("loadConfig resolves auth env vars, expands secret placeholders, and redact
       if (v === undefined) delete process.env[k];
       else process.env[k] = v;
     }
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("loadConfig resolves serverName from config, applies CLI override, and rejects invalid values", () => {
+  const dir = mkdtempSync(path.join(tmpdir(), "pi-tools-mcp-name-cfg-"));
+  try {
+    const cfgPath = path.join(dir, "pi-mcp.config.json");
+    writeFileSync(cfgPath, JSON.stringify({ serverName: "  configured-mcp  " }), "utf-8");
+
+    const fromCfg = loadConfig({ configPath: cfgPath });
+    assert.equal(fromCfg.config.serverName, "configured-mcp");
+
+    const overridden = loadConfig({ configPath: cfgPath, serverName: "  cli-mcp  " });
+    assert.equal(overridden.config.serverName, "cli-mcp");
+
+    assert.throws(() => loadConfig({ configPath: cfgPath, serverName: "   " }), /non-empty string/);
+    assert.throws(() => loadConfig({ configPath: cfgPath, serverName: "bad\r\nname" }), /control characters/);
+
+    const badCfgPath = path.join(dir, "bad-name.json");
+    writeFileSync(badCfgPath, JSON.stringify({ serverName: "" }), "utf-8");
+    assert.throws(() => loadConfig({ configPath: badCfgPath }), /non-empty string/);
+    assert.equal(validateConfigFile(badCfgPath).valid, false);
+
+    const ctrlCfgPath = path.join(dir, "ctrl-name.json");
+    writeFileSync(ctrlCfgPath, JSON.stringify({ serverName: "bad\nname" }), "utf-8");
+    assert.throws(() => loadConfig({ configPath: ctrlCfgPath }), /control characters/);
+  } finally {
     rmSync(dir, { recursive: true, force: true });
   }
 });

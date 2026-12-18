@@ -10,17 +10,25 @@ import {
   isInitializeRequest,
   ListToolsRequestSchema,
 } from "@modelcontextprotocol/sdk/types.js";
-import { type HttpServerConfig, PACKAGE_VERSION } from "./config.js";
+import { DEFAULT_SERVER_NAME, type HttpServerConfig, normalizeServerName, PACKAGE_VERSION } from "./config.js";
 import { createHttpAuthController, type HttpAuthController } from "./http-auth.js";
 import type { PiToolRuntime } from "./runtime.js";
 
 export const SERVER_INFO = {
-  name: "pi-tools-mcp",
+  name: DEFAULT_SERVER_NAME,
   version: PACKAGE_VERSION,
 };
 
+export function createServerInfo(serverName?: string): { name: string; version: string } {
+  return {
+    name: serverName === undefined ? DEFAULT_SERVER_NAME : normalizeServerName(serverName, "serverName"),
+    version: PACKAGE_VERSION,
+  };
+}
+
 export function createMcpServer(runtime: PiToolRuntime): Server {
-  const server = new Server(SERVER_INFO, {
+  const serverInfo = createServerInfo(runtime.config.serverName);
+  const server = new Server(serverInfo, {
     capabilities: {
       tools: {
         listChanged: true,
@@ -118,7 +126,8 @@ export async function startHttpServer(
   runtime: PiToolRuntime,
   httpConfig: HttpServerConfig,
 ): Promise<RunningHttpServer> {
-  const authController = createHttpAuthController(httpConfig);
+  const serverInfo = createServerInfo(runtime.config.serverName);
+  const authController = createHttpAuthController(httpConfig, serverInfo.name);
   if (authController.ephemeralSigningSecret) {
     console.warn(
       "[pi-tools-mcp] Warning: http.auth.oauth.signingSecret is not set; generated an ephemeral per-process secret (issued tokens become invalid on restart).",
@@ -148,7 +157,7 @@ export async function startHttpServer(
     const includeTools = !authController.enabled || authController.protectHealth || authController.authenticateRequest(req).authenticated;
     res.json({
       status: "ok",
-      server: SERVER_INFO,
+      server: serverInfo,
       ...(includeTools ? { tools: runtime.listMcpTools().map((t) => t.name) } : {}),
     });
   };

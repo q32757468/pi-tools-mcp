@@ -19,6 +19,7 @@ interface ParsedArgs {
   command: string;
   positionals: string[];
   configPath?: string;
+  serverName?: string;
   cwd?: string;
   pluginsDir?: string;
   skillPaths: string[];
@@ -54,6 +55,7 @@ Usage:
 
 Common / Server Options:
   -c, --config <path>       Path to config JSON (or set PI_MCP_CONFIG; also for list/config)
+      --server-name <name>  MCP server name exposed to clients (default: pi-tools-mcp)
       --cwd <path>          Working directory for tools (or set PI_MCP_CWD; also for list/config show)
       --plugins-dir <path>  Plugins directory (default: ~/.pi-tools-mcp/plugins, or PI_MCP_PLUGINS_DIR)
       --skill <path>        Additional skill file or directory (repeatable; also for list)
@@ -140,6 +142,12 @@ function parseCliArgs(argv: string[]): ParsedArgs {
       i = taken.nextIndex;
     } else if (arg.startsWith("--config=")) {
       result.configPath = takeInlineValue(arg, "--config");
+    } else if (arg === "--server-name") {
+      const taken = takeValue(i, arg);
+      result.serverName = taken.value;
+      i = taken.nextIndex;
+    } else if (arg.startsWith("--server-name=")) {
+      result.serverName = takeInlineValue(arg, "--server-name");
     } else if (arg === "--cwd") {
       const taken = takeValue(i, arg);
       result.cwd = taken.value;
@@ -246,6 +254,7 @@ async function main(): Promise<void> {
     if (subcommand === "show") {
       const loaded = loadConfig({
         configPath: args.configPath,
+        serverName: args.serverName,
         cwd: args.cwd,
         pluginsDir: args.pluginsDir,
         httpHost: args.httpHost,
@@ -282,6 +291,7 @@ async function main(): Promise<void> {
 
   const { config } = loadConfig({
     configPath: args.configPath,
+    serverName: args.serverName,
     cwd: args.cwd,
     pluginsDir: args.pluginsDir,
     httpHost: args.httpHost,
@@ -393,7 +403,7 @@ async function main(): Promise<void> {
     const running = await startHttpServer(runtime, config.http);
     const authSummary = running.authMethods.length > 0 ? running.authMethods.join(",") : "none";
     console.error(
-      `[pi-tools-mcp] HTTP server listening at ${running.url} (mode=${config.http.stateless ? "stateless" : "stateful"}, auth=${authSummary}, cwd=${config.cwd}, pluginsDir=${config.pluginsDir})`,
+      `[pi-tools-mcp] HTTP server listening at ${running.url} (serverName=${config.serverName}, mode=${config.http.stateless ? "stateless" : "stateful"}, auth=${authSummary}, cwd=${config.cwd}, pluginsDir=${config.pluginsDir})`,
     );
 
     const shutdown = async () => {

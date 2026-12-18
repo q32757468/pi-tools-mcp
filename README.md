@@ -178,6 +178,7 @@ Lookup order: `--config` / `PI_MCP_CONFIG` → `./pi-mcp.config.json` → `~/.pi
 | Field | Type | Default | Notes |
 | --- | --- | --- | --- |
 | `$schema` | `string` | — | Optional JSON Schema reference for editors |
+| `serverName` | `string` | `"pi-tools-mcp"` | MCP server name (`serverInfo.name`, `/health`, HTTP auth metadata); overridden by `--server-name` |
 | `cwd` | `string` | `process.cwd()` | Overridden by `--cwd` / `PI_MCP_CWD` |
 | `pluginsDir` | `string` | `~/.pi-tools-mcp/plugins` | Overridden by `--plugins-dir` / `PI_MCP_PLUGINS_DIR` |
 | `modelContext.provider` | `string` | `"configured"` | Exposed via `ctx.model.provider` / `PI_PROVIDER` |
