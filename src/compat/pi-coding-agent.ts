@@ -1,6 +1,6 @@
 import { homedir } from "node:os";
 import path from "node:path";
-import type { EventBus, ToolCallEvent } from "../types.js";
+import type { EventBus, ThinkingLevel, ToolCallEvent } from "../types.js";
 
 export * from "../types.js";
 export * from "../tools/index.js";
@@ -17,12 +17,26 @@ export {
   type TruncationResult,
 } from "../utils/truncate.js";
 export { withFileMutationQueue, withFileMutationQueues } from "../utils/file-mutation-queue.js";
+export { resizeImage, type ResizedImage } from "../utils/image-process.js";
 export * from "../utils/edit-diff.js";
 export * from "../utils/path-utils.js";
 
 /** Return Pi's agent configuration directory (defaults to ~/.pi/agent unless overridden). */
 export function getAgentDir(): string {
   return process.env.PI_CODING_AGENT_DIR || path.join(homedir(), ".pi", "agent");
+}
+
+/** Return an empty session context stub for extensions expecting Pi's `buildSessionContext()`. */
+export function buildSessionContext(
+  _entries?: unknown,
+  _leafId?: unknown,
+  _byId?: unknown,
+): { messages: unknown[]; thinkingLevel: ThinkingLevel; model: null } {
+  return {
+    messages: [],
+    thinkingLevel: "medium",
+    model: null,
+  };
 }
 
 /** Type guard matching Pi's built-in `isToolCallEventType(name, event)` helper. */

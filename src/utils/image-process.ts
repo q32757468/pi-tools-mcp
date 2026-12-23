@@ -9,6 +9,20 @@ export interface ProcessedImageSuccess {
   hints: string[];
 }
 
+export interface ResizedImage {
+  data: string;
+  mimeType: string;
+  width: number;
+  height: number;
+}
+
+interface InternalProcessedImageSuccess extends ProcessedImageSuccess {
+  width?: number;
+  height?: number;
+}
+
+type InternalProcessedImageResult = InternalProcessedImageSuccess | ProcessedImageError;
+
 export interface ProcessedImageError {
   ok: false;
   message: string;
@@ -96,6 +110,7 @@ export async function detectSupportedImageMimeTypeFromFile(filePath: string): Pr
 }
 
 function normalizeInlineMimeType(mimeType: string): "image/png" | "image/jpeg" | "image/gif" | "image/webp" | null {
+  if (typeof mimeType !== "string") return null;
   const base = mimeType.split(";")[0]?.trim().toLowerCase() ?? "";
   switch (base) {
     case "image/png":
@@ -185,15 +200,25 @@ function applyExifOrientation(
       return image;
     case 5: {
       const rotated = photon.rotate(image, 90);
-      photon.fliph(rotated);
-      return rotated;
+      try {
+        photon.fliph(rotated);
+        return rotated;
+      } catch (err) {
+        rotated.free();
+        throw err;
+      }
     }
     case 6:
       return photon.rotate(image, 90);
     case 7: {
       const rotated = photon.rotate(image, 270);
-      photon.fliph(rotated);
-      return rotated;
+      try {
+        photon.fliph(rotated);
+        return rotated;
+      } catch (err) {
+        rotated.free();
+        throw err;
+      }
     }
     case 8:
       return photon.rotate(image, 270);
@@ -223,6 +248,52 @@ export async function processImage(
     resizeOptions?: ModelImageResizeLimits;
   },
 ): Promise<ProcessedImageResult> {
+  const result = await processImageInternal(inputBytes, mimeType, options);
+  if (!result.ok) {
+    return result;
+  }
+  return {
+    ok: true,
+    data: result.data,
+    mimeType: result.mimeType,
+    hints: result.hints,
+  };
+}
+
+/**
+ * Resize and orient an image to fit within dimension and base64 byte limits,
+ * returning base64 data, MIME type, and final pixel dimensions (or `undefined` on failure).
+ */
+export async function resizeImage(
+  inputBytes: Uint8Array | Buffer,
+  mimeType: string,
+  options?: ModelImageResizeLimits,
+): Promise<ResizedImage | undefined> {
+  const result = await processImageInternal(inputBytes, mimeType, {
+    autoResizeImages: true,
+    resizeOptions: options,
+    requireDimensions: true,
+  });
+  if (!result.ok || result.width === undefined || result.height === undefined) {
+    return undefined;
+  }
+  return {
+    data: result.data,
+    mimeType: result.mimeType,
+    width: result.width,
+    height: result.height,
+  };
+}
+
+async function processImageInternal(
+  inputBytes: Buffer | Uint8Array,
+  mimeType: string,
+  options?: {
+    autoResizeImages?: boolean;
+    resizeOptions?: ModelImageResizeLimits;
+    requireDimensions?: boolean;
+  },
+): Promise<InternalProcessedImageResult> {
   const autoResizeImages = options?.autoResizeImages ?? true;
   const opts: Required<ModelImageResizeLimits> = {
     maxWidth: options?.resizeOptions?.maxWidth ?? DEFAULT_RESIZE_OPTIONS.maxWidth,
@@ -230,6 +301,20 @@ export async function processImage(
     maxBytes: options?.resizeOptions?.maxBytes ?? DEFAULT_RESIZE_OPTIONS.maxBytes,
     jpegQuality: options?.resizeOptions?.jpegQuality ?? DEFAULT_RESIZE_OPTIONS.jpegQuality,
   };
+
+  if (opts.maxWidth <= 0 || opts.maxHeight <= 0 || opts.maxBytes <= 0) {
+    return {
+      ok: false,
+      message: "[Image omitted: invalid resize limits.]",
+    };
+  }
+
+  if (typeof mimeType !== "string") {
+    return {
+      ok: false,
+      message: "[Image omitted: invalid image MIME type.]",
+    };
+  }
 
   let workingBytes = new Uint8Array(inputBytes);
   let normalizedMime = normalizeInlineMimeType(mimeType);
@@ -245,7 +330,13 @@ export async function processImage(
     }
     try {
       const raw = photon.PhotonImage.new_from_byteslice(workingBytes);
-      const oriented = applyExifOrientation(photon, raw, workingBytes);
+      let oriented: InstanceType<PhotonModule["PhotonImage"]>;
+      try {
+        oriented = applyExifOrientation(photon, raw, workingBytes);
+      } catch (err) {
+        raw.free();
+        throw err;
+      }
       if (oriented !== raw) raw.free();
       try {
         workingBytes = new Uint8Array(oriented.get_bytes());
@@ -269,7 +360,7 @@ export async function processImage(
 
   const base64Size = Math.ceil(workingBytes.byteLength / 3) * 4;
   if (!autoResizeImages || !photon) {
-    if (!autoResizeImages || base64Size < opts.maxBytes) {
+    if (!options?.requireDimensions && (!autoResizeImages || base64Size < opts.maxBytes)) {
       return {
         ok: true,
         data: Buffer.from(workingBytes).toString("base64"),
@@ -279,14 +370,21 @@ export async function processImage(
     }
     return {
       ok: false,
-      message: `[Image omitted: size (${formatSize(base64Size)}) exceeds limit (${formatSize(opts.maxBytes)}) and image resizer is unavailable.]`,
+      message: options?.requireDimensions
+        ? "[Image omitted: image resizer is unavailable.]"
+        : `[Image omitted: size (${formatSize(base64Size)}) exceeds limit (${formatSize(opts.maxBytes)}) and image resizer is unavailable.]`,
     };
   }
 
   let image: InstanceType<PhotonModule["PhotonImage"]> | undefined;
   try {
     const raw = photon.PhotonImage.new_from_byteslice(workingBytes);
-    image = applyExifOrientation(photon, raw, workingBytes);
+    try {
+      image = applyExifOrientation(photon, raw, workingBytes);
+    } catch (err) {
+      raw.free();
+      throw err;
+    }
     if (image !== raw) raw.free();
 
     const originalWidth = image.get_width();
@@ -299,6 +397,8 @@ export async function processImage(
         data: Buffer.from(workingBytes).toString("base64"),
         mimeType: normalizedMime,
         hints,
+        width: originalWidth,
+        height: originalHeight,
       };
     }
 
@@ -324,7 +424,7 @@ export async function processImage(
             }
           }
         }
-        return best;
+        return { ...best, width: resized.get_width(), height: resized.get_height() };
       } finally {
         if (resized !== image) {
           resized.free();
@@ -339,8 +439,8 @@ export async function processImage(
       const targetWidth = Math.max(1, Math.round(originalWidth * scale));
       const targetHeight = Math.max(1, Math.round(originalHeight * scale));
       const candidate = pickSmallestAtDimensions(targetWidth, targetHeight);
-      chosen = { ...candidate, width: targetWidth, height: targetHeight };
-      if (candidate.encodedSize < opts.maxBytes || (targetWidth === 1 && targetHeight === 1)) {
+      chosen = candidate;
+      if (candidate.encodedSize < opts.maxBytes || (candidate.width === 1 && candidate.height === 1)) {
         break;
       }
       scale *= 0.7;
@@ -365,9 +465,11 @@ export async function processImage(
       data: chosen.data,
       mimeType: chosen.mimeType,
       hints,
+      width: chosen.width,
+      height: chosen.height,
     };
   } catch {
-    if (base64Size < opts.maxBytes) {
+    if (!options?.requireDimensions && base64Size < opts.maxBytes) {
       return {
         ok: true,
         data: Buffer.from(workingBytes).toString("base64"),

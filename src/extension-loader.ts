@@ -1,7 +1,9 @@
 import { spawn } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
+import * as nodeModule from "node:module";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { createJiti } from "jiti";
 import { createEventBus } from "./compat/pi-coding-agent.js";
 import {
@@ -78,6 +80,9 @@ function resolveLocalModule(relativeNoExt: string): string {
 }
 
 let cachedAliases: Record<string, string> | undefined;
+let cachedAliasUrls: Record<string, string> | undefined;
+let aliasHookRegistered = false;
+const extensionAliasRoots = new Set<string>();
 
 function getExtensionModuleAliases(): Record<string, string> {
   if (cachedAliases) {
@@ -110,11 +115,75 @@ function getExtensionModuleAliases(): Record<string, string> {
     "@sinclair/typebox/compile": typeboxCompileEntry,
     "@sinclair/typebox/value": typeboxValueEntry,
   };
+  cachedAliasUrls = Object.fromEntries(
+    Object.entries(cachedAliases).map(([specifier, target]) => [specifier, pathToFileURL(target).href]),
+  );
   return cachedAliases;
+}
+
+function isUnderExtensionAliasRoot(parentURL: string | undefined): boolean {
+  if (!parentURL || !parentURL.startsWith("file://")) {
+    return false;
+  }
+  let parentPath: string;
+  try {
+    parentPath = path.resolve(fileURLToPath(parentURL));
+  } catch {
+    return false;
+  }
+  for (const root of extensionAliasRoots) {
+    if (parentPath === root || parentPath.startsWith(root + path.sep)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function ensureExtensionAliasHooks(discovered: DiscoveredExtension[]): void {
+  getExtensionModuleAliases();
+  for (const item of discovered) {
+    const dir = path.dirname(item.entryPath);
+    extensionAliasRoots.add(path.resolve(dir));
+    extensionAliasRoots.add(canonicalKey(dir));
+    if (item.sourceInfo.baseDir) {
+      extensionAliasRoots.add(path.resolve(item.sourceInfo.baseDir));
+      extensionAliasRoots.add(canonicalKey(item.sourceInfo.baseDir));
+    }
+  }
+
+  if (aliasHookRegistered || typeof nodeModule.registerHooks !== "function") {
+    return;
+  }
+  aliasHookRegistered = true;
+
+  nodeModule.registerHooks({
+    resolve(specifier, context, nextResolve) {
+      const aliasUrl = cachedAliasUrls?.[specifier];
+      if (aliasUrl && isUnderExtensionAliasRoot(context.parentURL)) {
+        return { url: aliasUrl, shortCircuit: true };
+      }
+      return nextResolve(specifier, context);
+    },
+  });
 }
 
 function isExtensionScriptFile(fileName: string): boolean {
   return (fileName.endsWith(".ts") || fileName.endsWith(".js") || fileName.endsWith(".mjs")) && !fileName.endsWith(".d.ts");
+}
+
+function isExistingFile(filePath: string): boolean {
+  if (!existsSync(filePath)) return false;
+  try {
+    return statSync(filePath).isFile();
+  } catch {
+    return false;
+  }
+}
+
+interface CollectOptions {
+  visited?: Set<string>;
+  allowManifest?: boolean;
+  checkVisited?: boolean;
 }
 
 function readPiManifestExtensions(packageDir: string): string[] | undefined {
@@ -129,7 +198,7 @@ function readPiManifestExtensions(packageDir: string): string[] | undefined {
     };
     const declared = pkg.pi?.extensions;
     if (typeof declared === "string") {
-      return [path.resolve(packageDir, declared)];
+      return declared.trim().length > 0 ? [path.resolve(packageDir, declared)] : [];
     }
     if (Array.isArray(declared)) {
       return declared
@@ -142,31 +211,83 @@ function readPiManifestExtensions(packageDir: string): string[] | undefined {
   return undefined;
 }
 
+function collectManifestEntries(
+  ownerPath: string,
+  manifestEntries: string[],
+  sourceKind: ToolSourceInfo["source"],
+  origin: ToolSourceInfo["origin"],
+  baseDir: string,
+  out: DiscoveredExtension[],
+  visited: Set<string>,
+): void {
+  const ownerKey = canonicalKey(ownerPath);
+  let selfRefHandled = false;
+  for (const entry of manifestEntries) {
+    if (!existsSync(entry)) continue;
+    const st = statSync(entry);
+    if (st.isFile()) {
+      out.push({
+        entryPath: entry,
+        sourceInfo: createSyntheticSourceInfo(entry, { source: sourceKind, origin, baseDir }),
+      });
+      continue;
+    }
+    if (!st.isDirectory()) continue;
+
+    const entryKey = canonicalKey(entry);
+    const isSelfRef = entryKey === ownerKey;
+    if (isSelfRef) {
+      if (selfRefHandled) continue;
+      selfRefHandled = true;
+    } else if (visited.has(entryKey)) {
+      continue;
+    }
+
+    const prevCount = out.length;
+    const hasNestedManifest = !isSelfRef && readPiManifestExtensions(entry) !== undefined;
+    collectFromPath(entry, sourceKind, origin, baseDir, out, {
+      visited,
+      allowManifest: !isSelfRef,
+      checkVisited: !isSelfRef,
+    });
+    if (out.length === prevCount && !hasNestedManifest) {
+      collectFromDirectory(entry, sourceKind, origin, baseDir, out, {
+        visited,
+        allowManifest: false,
+        checkVisited: false,
+      });
+    }
+  }
+}
+
 function collectFromDirectory(
   dirPath: string,
   sourceKind: ToolSourceInfo["source"],
   origin: ToolSourceInfo["origin"],
   baseDir: string,
   out: DiscoveredExtension[],
+  options: CollectOptions = {},
 ): void {
   if (!existsSync(dirPath)) return;
+  const visited = options.visited ?? new Set<string>();
+  const allowManifest = options.allowManifest ?? true;
+  const checkVisited = options.checkVisited ?? true;
 
-  const manifestEntries = readPiManifestExtensions(dirPath);
-  if (manifestEntries) {
-    for (const entry of manifestEntries) {
-      if (existsSync(entry)) {
-        out.push({
-          entryPath: entry,
-          sourceInfo: createSyntheticSourceInfo(entry, { source: sourceKind, origin, baseDir }),
-        });
-      }
+  const dirKey = canonicalKey(dirPath);
+  if (checkVisited && visited.has(dirKey)) return;
+  visited.add(dirKey);
+
+  if (allowManifest) {
+    const manifestEntries = readPiManifestExtensions(dirPath);
+    if (manifestEntries) {
+      collectManifestEntries(dirPath, manifestEntries, sourceKind, origin, baseDir, out, visited);
+      return;
     }
-    return;
   }
 
   for (const indexFile of ["index.ts", "index.js", "index.mjs"]) {
     const idxPath = path.join(dirPath, indexFile);
-    if (existsSync(idxPath)) {
+    if (isExistingFile(idxPath)) {
       out.push({
         entryPath: idxPath,
         sourceInfo: createSyntheticSourceInfo(idxPath, { source: sourceKind, origin, baseDir }),
@@ -180,13 +301,24 @@ function collectFromDirectory(
       continue;
     }
     const fullPath = path.join(dirPath, entry.name);
-    if (entry.isFile() && isExtensionScriptFile(entry.name)) {
+    let isFile = entry.isFile();
+    let isDirectory = entry.isDirectory();
+    if (!isFile && !isDirectory && entry.isSymbolicLink()) {
+      try {
+        const linkStat = statSync(fullPath);
+        isFile = linkStat.isFile();
+        isDirectory = linkStat.isDirectory();
+      } catch {
+        continue;
+      }
+    }
+    if (isFile && isExtensionScriptFile(entry.name)) {
       out.push({
         entryPath: fullPath,
         sourceInfo: createSyntheticSourceInfo(fullPath, { source: sourceKind, origin, baseDir }),
       });
-    } else if (entry.isDirectory()) {
-      collectFromPath(fullPath, sourceKind, origin, dirPath, out);
+    } else if (isDirectory) {
+      collectFromPath(fullPath, sourceKind, origin, dirPath, out, { visited });
     }
   }
 }
@@ -197,6 +329,7 @@ function collectFromPath(
   origin: ToolSourceInfo["origin"],
   baseDir: string,
   out: DiscoveredExtension[],
+  options: CollectOptions = {},
 ): void {
   if (!existsSync(targetPath)) return;
   const st = statSync(targetPath);
@@ -209,22 +342,25 @@ function collectFromPath(
   }
   if (!st.isDirectory()) return;
 
-  const manifestEntries = readPiManifestExtensions(targetPath);
-  if (manifestEntries) {
-    for (const entry of manifestEntries) {
-      if (existsSync(entry)) {
-        out.push({
-          entryPath: entry,
-          sourceInfo: createSyntheticSourceInfo(entry, { source: sourceKind, origin, baseDir }),
-        });
-      }
+  const visited = options.visited ?? new Set<string>();
+  const allowManifest = options.allowManifest ?? true;
+  const checkVisited = options.checkVisited ?? true;
+
+  const targetKey = canonicalKey(targetPath);
+  if (checkVisited && visited.has(targetKey)) return;
+  visited.add(targetKey);
+
+  if (allowManifest) {
+    const manifestEntries = readPiManifestExtensions(targetPath);
+    if (manifestEntries) {
+      collectManifestEntries(targetPath, manifestEntries, sourceKind, origin, baseDir, out, visited);
+      return;
     }
-    return;
   }
 
   for (const indexFile of ["index.ts", "index.js", "index.mjs"]) {
     const idxPath = path.join(targetPath, indexFile);
-    if (existsSync(idxPath)) {
+    if (isExistingFile(idxPath)) {
       out.push({
         entryPath: idxPath,
         sourceInfo: createSyntheticSourceInfo(idxPath, { source: sourceKind, origin, baseDir }),
@@ -236,7 +372,7 @@ function collectFromPath(
   // Also check `extensions/` subdirectory for package-style layouts without `pi.extensions` manifest.
   const nestedExtDir = path.join(targetPath, "extensions");
   if (existsSync(nestedExtDir) && statSync(nestedExtDir).isDirectory()) {
-    collectFromDirectory(nestedExtDir, sourceKind, origin, targetPath, out);
+    collectFromDirectory(nestedExtDir, sourceKind, origin, targetPath, out, { visited });
   }
 }
 
@@ -435,6 +571,47 @@ export function createNoOpUIContext(): ExtensionUIContext {
   };
 }
 
+export function createNoOpSessionManager(sessionId: string): {
+  getBranch: () => unknown[];
+  getEntries: () => unknown[];
+  getLeafId: () => null;
+  getSessionId: () => string;
+  getSessionFile: () => undefined;
+  getSessionDir: () => string;
+  getHeader: () => null;
+} {
+  return {
+    getBranch: () => [],
+    getEntries: () => [],
+    getLeafId: () => null,
+    getSessionId: () => sessionId,
+    getSessionFile: () => undefined,
+    getSessionDir: () => "",
+    getHeader: () => null,
+  };
+}
+
+export function createNoOpModelRegistry(): {
+  getAll: () => unknown[];
+  getAvailable: () => unknown[];
+  find: (provider?: string, modelId?: string) => undefined;
+  getProviderAuth: (provider?: string) => Promise<undefined>;
+  getApiKeyAndHeaders: (model?: unknown) => Promise<{ ok: false; error: string }>;
+  isUsingOAuth: (model?: unknown) => boolean;
+} {
+  return {
+    getAll: () => [],
+    getAvailable: () => [],
+    find: () => undefined,
+    getProviderAuth: async () => undefined,
+    getApiKeyAndHeaders: async () => ({
+      ok: false,
+      error: "Model registry authentication is not available in standalone MCP mode",
+    }),
+    isUsingOAuth: () => false,
+  };
+}
+
 export interface ExtensionCoreBindings {
   getSettings: () => Record<string, unknown>;
   getActiveTools: () => string[];
@@ -464,6 +641,8 @@ export class ToolExtensionRunner {
   readonly cwd: string;
   private bindings?: ExtensionCoreBindings;
   private uiContext: ExtensionUIContext = createNoOpUIContext();
+  private readonly sessionManager = createNoOpSessionManager(randomUUID());
+  private readonly modelRegistry = createNoOpModelRegistry();
   private errorListeners = new Set<(err: { extensionPath: string; event: string; error: string }) => void>();
   private invalidated = false;
 
@@ -521,14 +700,17 @@ export class ToolExtensionRunner {
         options?.onError?.(new Error("Compaction is not available in standalone MCP mode"));
       },
       getSystemPrompt: () => "",
+      sessionManager: this.sessionManager,
+      modelRegistry: this.modelRegistry,
     };
   }
 
-  createToolContext(toolCallId: string, _signal?: AbortSignal): ExtensionToolContext {
+  createToolContext(toolCallId: string, signal?: AbortSignal): ExtensionToolContext {
     const base = this.createContext();
     const bindings = this.bindings;
     return {
       ...base,
+      signal,
       get tools() {
         return bindings?.getCallableTools() ?? ([] as readonly import("./types.js").AgentTool[]);
       },
@@ -658,6 +840,7 @@ export async function loadToolExtensions(options: {
   }
 
   const eventBus: EventBus = createEventBus();
+  ensureExtensionAliasHooks(discovered);
   const jiti = createJiti(import.meta.url, {
     alias: getExtensionModuleAliases(),
     moduleCache: false,
