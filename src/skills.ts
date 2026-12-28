@@ -608,7 +608,7 @@ export function buildSkillToolDescription(
 ): string {
   const visibleSkills = skills.filter((s) => !s.disableModelInvocation);
   const baseIntro =
-    "Load a Pi skill's specialized instructions and supporting file paths by name. " +
+    "Load a skill's specialized instructions and supporting file paths by name. " +
     'Use this when a task matches a skill\'s description, or omit "name" to list all available skills.';
 
   if (visibleSkills.length === 0) {

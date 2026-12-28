@@ -131,7 +131,7 @@ export function createSkillToolDefinition(
     name: "skill",
     label: "skill",
     description: buildSkillToolDescription(initialSkills, options.maxDescriptionChars),
-    promptSnippet: "Load a Pi skill's specialized instructions and supporting file paths",
+    promptSnippet: "Load a skill's specialized instructions and supporting file paths",
     parameters: skillSchema,
     annotations: {
       readOnlyHint: true,
