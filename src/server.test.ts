@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFile, spawn } from "node:child_process";
 import { createHmac } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
 import { homedir, tmpdir } from "node:os";
 import path from "node:path";
@@ -1517,5 +1517,252 @@ export default function (_pi: ExtensionAPI) {}
     assert.equal(existsSync(linkPluginsDir), false);
     await pmLink.install(validExt, { link: true });
     assert.equal(existsSync(path.join(linkPluginsDir, "settings.json")), true);
+  });
+
+  it("supports --http --detach with ready handshake, log file, error propagation, and clean env", async () => {
+    const cliPath = path.join(PROJECT_ROOT, "dist", "cli.js");
+    const workspace = createTempDir("pi-mcp-detach-ws-");
+    const pluginsDir = createTempDir("pi-mcp-detach-plugins-");
+    const logDir = createTempDir("pi-mcp-detach-logs-");
+    cleanupPaths.push(workspace, pluginsDir, logDir);
+
+    const isAlive = (pid: number): boolean => {
+      try {
+        process.kill(pid, 0);
+      } catch {
+        return false;
+      }
+      if (process.platform === "linux") {
+        try {
+          const stat = readFileSync(`/proc/${pid}/stat`, "utf-8");
+          const closeParen = stat.lastIndexOf(")");
+          const stateChar = closeParen !== -1 ? stat.charAt(closeParen + 2) : "";
+          if (stateChar === "Z" || stateChar === "X") return false;
+        } catch {
+          return false;
+        }
+      }
+      return true;
+    };
+
+    const waitForExit = async (pid: number, timeoutMs = 5000): Promise<boolean> => {
+      const deadline = Date.now() + timeoutMs;
+      while (Date.now() < deadline) {
+        if (!isAlive(pid)) return true;
+        await new Promise((resolve) => setTimeout(resolve, 50));
+      }
+      return !isAlive(pid);
+    };
+
+    // 1. Help documents --detach and --log-file
+    const helpRes = await execFileAsync(process.execPath, [cliPath, "--help"]);
+    assert.match(helpRes.stdout, /--detach/);
+    assert.match(helpRes.stdout, /--log-file/);
+
+    // 2. Reject invalid flag combinations
+    const logFile = path.join(logDir, "server.log");
+    await assert.rejects(
+      () => execFileAsync(process.execPath, [cliPath, "--detach"]),
+      (err: unknown) => {
+        const stderr = (err as { stderr?: string }).stderr ?? "";
+        return stderr.includes("--detach requires --http");
+      },
+    );
+    await assert.rejects(
+      () => execFileAsync(process.execPath, [cliPath, "--stdio", "--detach"]),
+      (err: unknown) => {
+        const stderr = (err as { stderr?: string }).stderr ?? "";
+        return stderr.includes("--detach requires --http");
+      },
+    );
+    await assert.rejects(
+      () => execFileAsync(process.execPath, [cliPath, "list", "--detach"]),
+      (err: unknown) => {
+        const stderr = (err as { stderr?: string }).stderr ?? "";
+        return stderr.includes("--detach is only supported with serve --http");
+      },
+    );
+    await assert.rejects(
+      () => execFileAsync(process.execPath, [cliPath, "--http", "--log-file", logFile]),
+      (err: unknown) => {
+        const stderr = (err as { stderr?: string }).stderr ?? "";
+        return stderr.includes("--log-file requires --detach");
+      },
+    );
+
+    // 3. Start detached HTTP server and verify it is immediately usable
+    const port = await getFreePort();
+    let detachedPid: number | undefined;
+    try {
+      const startRes = await execFileAsync(
+        process.execPath,
+        [
+          cliPath,
+          "--http",
+          "--detach",
+          "--host",
+          "127.0.0.1",
+          "--port",
+          String(port),
+          "--cwd",
+          workspace,
+          "--plugins-dir",
+          pluginsDir,
+          "--log-file",
+          logFile,
+        ],
+        { timeout: 15_000 },
+      );
+
+      const match = startRes.stdout.match(
+        /Detached HTTP server ready \(pid=(\d+), url=(http:\/\/127\.0\.0\.1:\d+\/mcp), log=(.+)\)/,
+      );
+      assert.ok(match, `Unexpected stdout: ${startRes.stdout}`);
+      detachedPid = Number(match[1]);
+      const url = match[2];
+      assert.equal(match[3], logFile);
+      assert.ok(isAlive(detachedPid));
+
+      // Verify /health responds immediately after parent exits
+      const healthRes = await fetch(`http://127.0.0.1:${port}/health`);
+      assert.equal(healthRes.status, 200);
+      const healthJson = (await healthRes.json()) as { status?: string; tools?: string[] };
+      assert.equal(healthJson.status, "ok");
+      assert.ok(healthJson.tools?.includes("bash"));
+
+      // Verify log file contents and mode (POSIX)
+      assert.equal(existsSync(logFile), true);
+      const logContent = readFileSync(logFile, "utf-8");
+      assert.match(logContent, /HTTP server listening at/);
+      if (process.platform !== "win32") {
+        assert.equal(statSync(logFile).mode & 0o777, 0o600);
+      }
+
+      // Verify MCP works end-to-end and PI_MCP_DETACH_CHILD is cleared from child env
+      const client = new Client({ name: "detach-test-client", version: "1.0.0" });
+      const transport = new StreamableHTTPClientTransport(new URL(url));
+      try {
+        await client.connect(transport);
+        const result = await client.callTool({
+          name: "bash",
+          arguments: { command: 'printf "val=%s" "${PI_MCP_DETACH_CHILD:-}"' },
+        });
+        const text = getFirstText(result as { content: Array<{ type: string; text?: string }> });
+        assert.equal(text.trim(), "val=");
+      } finally {
+        await transport.close().catch(() => {});
+        await client.close().catch(() => {});
+      }
+
+      // 4. Starting a second detached server on the same occupied port fails instead of fake success
+      const conflictLog = path.join(logDir, "conflict.log");
+      await assert.rejects(
+        () =>
+          execFileAsync(
+            process.execPath,
+            [
+              cliPath,
+              "--http",
+              "--detach",
+              "--host",
+              "127.0.0.1",
+              "--port",
+              String(port),
+              "--cwd",
+              workspace,
+              "--plugins-dir",
+              pluginsDir,
+              "--log-file",
+              conflictLog,
+            ],
+            { timeout: 15_000 },
+          ),
+        (err: unknown) => {
+          const stderr = (err as { stderr?: string }).stderr ?? "";
+          return /EADDRINUSE|in use/i.test(stderr) && stderr.includes(conflictLog);
+        },
+      );
+
+      // 5. SIGTERM cleanly stops the detached server
+      process.kill(detachedPid, "SIGTERM");
+      const exited = await waitForExit(detachedPid, 5000);
+      assert.equal(exited, true, `Detached process ${detachedPid} did not exit after SIGTERM`);
+      detachedPid = undefined;
+
+      // 6. Pre-set PI_MCP_DETACH_CHILD=1 from an IPC-connected caller still detaches properly
+      const ipcPort = await getFreePort();
+      const ipcLog = path.join(logDir, "ipc-caller.log");
+      const ipcMessages: unknown[] = [];
+      let ipcStdout = "";
+      let ipcStderr = "";
+      const ipcExitCode = await new Promise<number | null>((resolve, reject) => {
+        const caller = spawn(
+          process.execPath,
+          [
+            cliPath,
+            "--http",
+            "--detach",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            String(ipcPort),
+            "--cwd",
+            workspace,
+            "--plugins-dir",
+            pluginsDir,
+            "--log-file",
+            ipcLog,
+          ],
+          {
+            stdio: ["ignore", "pipe", "pipe", "ipc"],
+            env: { ...process.env, PI_MCP_DETACH_CHILD: "1" },
+          },
+        );
+        const timer = setTimeout(() => {
+          caller.kill("SIGTERM");
+          reject(new Error("Caller with IPC + PI_MCP_DETACH_CHILD=1 did not detach and exit"));
+        }, 15_000);
+        caller.stdout?.on("data", (chunk) => {
+          ipcStdout += String(chunk);
+        });
+        caller.stderr?.on("data", (chunk) => {
+          ipcStderr += String(chunk);
+        });
+        caller.on("message", (msg) => ipcMessages.push(msg));
+        caller.once("error", (err) => {
+          clearTimeout(timer);
+          reject(err);
+        });
+        caller.once("close", (code) => {
+          clearTimeout(timer);
+          resolve(code);
+        });
+      });
+      assert.equal(ipcExitCode, 0, `Unexpected exit=${ipcExitCode}, stderr=${ipcStderr}`);
+      assert.deepEqual(ipcMessages, []);
+      const ipcMatch = ipcStdout.match(/Detached HTTP server ready \(pid=(\d+),/);
+      assert.ok(ipcMatch, `Unexpected stdout: ${ipcStdout}`);
+      detachedPid = Number(ipcMatch[1]);
+      assert.ok(isAlive(detachedPid));
+      process.kill(detachedPid, "SIGTERM");
+      assert.equal(await waitForExit(detachedPid, 5000), true);
+      detachedPid = undefined;
+    } finally {
+      if (detachedPid !== undefined && isAlive(detachedPid)) {
+        try {
+          process.kill(detachedPid, "SIGTERM");
+        } catch {
+          // Ignore cleanup errors.
+        }
+        await waitForExit(detachedPid, 3000);
+        if (isAlive(detachedPid)) {
+          try {
+            process.kill(detachedPid, "SIGKILL");
+          } catch {
+            // Ignore cleanup errors.
+          }
+        }
+      }
+    }
   });
 });

@@ -1,6 +1,6 @@
 import type { Request, Response } from "express";
 import { randomUUID } from "node:crypto";
-import type { Server as HttpServer } from "node:http";
+import { createServer as createHttpServer, type Server as HttpServer } from "node:http";
 import { createMcpExpressApp } from "@modelcontextprotocol/sdk/server/express.js";
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
@@ -296,8 +296,18 @@ export async function startHttpServer(
   }
 
   const httpServer = await new Promise<HttpServer>((resolve, reject) => {
-    const srv = app.listen(httpConfig.port, httpConfig.host, () => resolve(srv));
-    srv.once("error", reject);
+    const srv = createHttpServer(app);
+    const onError = (err: Error) => {
+      srv.off("listening", onListening);
+      reject(err);
+    };
+    const onListening = () => {
+      srv.off("error", onError);
+      resolve(srv);
+    };
+    srv.once("error", onError);
+    srv.once("listening", onListening);
+    srv.listen(httpConfig.port, httpConfig.host);
   });
 
   const address = httpServer.address();

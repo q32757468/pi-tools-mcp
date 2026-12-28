@@ -1,7 +1,11 @@
 #!/usr/bin/env node
+import { spawn } from "node:child_process";
+import { closeSync, fchmodSync, fstatSync, mkdirSync, openSync } from "node:fs";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import {
   CONFIG_JSON_SCHEMA,
+  getDefaultUserDataDir,
   loadConfig,
   PACKAGE_VERSION,
   redactConfigForDisplay,
@@ -25,6 +29,8 @@ interface ParsedArgs {
   skillPaths: string[];
   http: boolean;
   stdio: boolean;
+  detach: boolean;
+  logFile?: string;
   httpHost?: string;
   httpPort?: number;
   httpPath?: string;
@@ -34,6 +40,211 @@ interface ParsedArgs {
   force: boolean;
   help: boolean;
   version: boolean;
+}
+
+type DetachMessage =
+  | { type: "ready"; pid: number; url: string; port: number; host: string }
+  | { type: "error"; message: string };
+
+interface DetachedReadyInfo {
+  pid: number;
+  url: string;
+  port: number;
+  host: string;
+  logFile: string;
+}
+
+const DETACH_CHILD_ENV = "PI_MCP_DETACH_CHILD";
+const DETACH_READY_TIMEOUT_MS = 15_000;
+// Capture and clear immediately so tools (e.g. bash) spawned by a detached server do not inherit it.
+// Also require "--detach" to be absent (stripped by spawnDetachedHttpServer) so an IPC-connected
+// caller that happens to have PI_MCP_DETACH_CHILD=1 in its env still spawns a detached child.
+const IS_DETACH_CHILD =
+  process.env[DETACH_CHILD_ENV] === "1" &&
+  typeof process.send === "function" &&
+  !process.argv.slice(2).includes("--detach");
+delete process.env[DETACH_CHILD_ENV];
+
+// Avoid crashing on closed pipes (EPIPE), or on stdio errors inside detached child processes.
+const onStdStreamError = (err: NodeJS.ErrnoException) => {
+  if (IS_DETACH_CHILD || err.code === "EPIPE") {
+    return;
+  }
+  throw err;
+};
+process.stdout.on("error", onStdStreamError);
+process.stderr.on("error", onStdStreamError);
+
+function sendDetachMessage(message: DetachMessage): Promise<void> {
+  const send = process.send?.bind(process);
+  if (!IS_DETACH_CHILD || !send || !process.connected) {
+    return Promise.resolve();
+  }
+  return new Promise((resolve) => {
+    let done = false;
+    const finish = () => {
+      if (done) return;
+      done = true;
+      clearTimeout(fallback);
+      resolve();
+    };
+    const fallback = setTimeout(finish, 1000);
+    fallback.unref();
+    try {
+      send(message, undefined, undefined, () => finish());
+    } catch {
+      finish();
+    }
+  });
+}
+
+function getDefaultDetachLogFile(port: number): string {
+  const label = port > 0 ? `http-${port}` : `http-auto-${process.pid}-${Date.now()}`;
+  return path.join(getDefaultUserDataDir(), "logs", `${label}.log`);
+}
+
+function stripDetachFlags(argv: string[]): string[] {
+  const filtered: string[] = [];
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
+    if (arg === "--detach") {
+      continue;
+    }
+    if (arg === "--log-file") {
+      i++;
+      continue;
+    }
+    if (arg.startsWith("--log-file=")) {
+      continue;
+    }
+    filtered.push(arg);
+  }
+  return filtered;
+}
+
+async function spawnDetachedHttpServer(
+  rawArgv: string[],
+  logFile: string,
+): Promise<DetachedReadyInfo> {
+  mkdirSync(path.dirname(logFile), { recursive: true, mode: 0o700 });
+  const logFd = openSync(logFile, "a", 0o600);
+  try {
+    if (fstatSync(logFd).isFile()) {
+      fchmodSync(logFd, 0o600);
+    }
+  } catch {
+    // Ignore chmod failures on filesystems that do not support POSIX modes.
+  }
+
+  const entry = fileURLToPath(import.meta.url);
+  const childArgs = [entry, ...stripDetachFlags(rawArgv)];
+  let child: ReturnType<typeof spawn>;
+  try {
+    child = spawn(process.execPath, childArgs, {
+      detached: true,
+      windowsHide: true,
+      cwd: process.cwd(),
+      stdio: ["ignore", logFd, logFd, "ipc"],
+      env: { ...process.env, [DETACH_CHILD_ENV]: "1" },
+    });
+  } finally {
+    try {
+      closeSync(logFd);
+    } catch {
+      // Best-effort close of parent's duplicated fd.
+    }
+  }
+
+  return new Promise<DetachedReadyInfo>((resolve, reject) => {
+    let settled = false;
+
+    const cleanup = () => {
+      clearTimeout(timer);
+      child.off("message", onMessage);
+      child.off("exit", onExit);
+      child.off("error", onError);
+    };
+
+    const disconnectAndUnref = () => {
+      if (child.connected) {
+        try {
+          child.disconnect();
+        } catch {
+          // Ignore races during IPC channel teardown.
+        }
+      }
+      child.unref();
+    };
+
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      if (child.pid) {
+        try {
+          process.kill(child.pid, "SIGTERM");
+        } catch {
+          // Ignore if child already exited.
+        }
+      }
+      disconnectAndUnref();
+      reject(
+        new Error(
+          `Timed out waiting for detached HTTP server to become ready after ${DETACH_READY_TIMEOUT_MS}ms (see log: ${logFile})`,
+        ),
+      );
+    }, DETACH_READY_TIMEOUT_MS);
+
+    const onMessage = (raw: unknown) => {
+      if (settled || typeof raw !== "object" || raw === null) return;
+      const msg = raw as Partial<DetachMessage>;
+      if (
+        msg.type === "ready" &&
+        typeof msg.pid === "number" &&
+        typeof msg.url === "string" &&
+        typeof msg.port === "number" &&
+        typeof msg.host === "string"
+      ) {
+        settled = true;
+        cleanup();
+        disconnectAndUnref();
+        resolve({
+          pid: msg.pid,
+          url: msg.url,
+          port: msg.port,
+          host: msg.host,
+          logFile,
+        });
+      } else if (msg.type === "error" && typeof msg.message === "string") {
+        settled = true;
+        cleanup();
+        disconnectAndUnref();
+        reject(new Error(`${msg.message} (see log: ${logFile})`));
+      }
+    };
+
+    const onExit = (code: number | null, signal: NodeJS.Signals | null) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(
+        new Error(
+          `Detached HTTP server exited before becoming ready (code=${code ?? "null"}, signal=${signal ?? "null"}). See log: ${logFile}`,
+        ),
+      );
+    };
+
+    const onError = (err: Error) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(new Error(`Failed to spawn detached HTTP server: ${err.message} (see log: ${logFile})`));
+    };
+
+    child.on("message", onMessage);
+    child.once("exit", onExit);
+    child.once("error", onError);
+  });
 }
 
 const KNOWN_COMMANDS = new Set(["serve", "install", "remove", "update", "list", "init-config", "config"]);
@@ -61,6 +272,8 @@ Common / Server Options:
       --skill <path>        Additional skill file or directory (repeatable; also for list)
       --http                Run Streamable HTTP transport instead of stdio
       --stdio               Run stdio transport (default; blocks waiting for JSON-RPC on stdin)
+      --detach              Run --http server in background after it is listening
+      --log-file <path>     Log file path for --detach (default: ~/.pi-tools-mcp/logs/http-<port>.log)
       --host <host>         HTTP bind hostname (default: 127.0.0.1)
       --port <port>         HTTP port (default: 3000)
       --path <path>         HTTP MCP endpoint path (default: /mcp; health endpoint is always /health)
@@ -105,6 +318,7 @@ function parseCliArgs(argv: string[]): ParsedArgs {
     skillPaths: [],
     http: false,
     stdio: false,
+    detach: false,
     link: false,
     skipDeps: false,
     force: false,
@@ -170,6 +384,14 @@ function parseCliArgs(argv: string[]): ParsedArgs {
       result.http = true;
     } else if (arg === "--stdio") {
       result.stdio = true;
+    } else if (arg === "--detach") {
+      result.detach = true;
+    } else if (arg === "--log-file") {
+      const taken = takeValue(i, arg);
+      result.logFile = resolveMaybeRelative(taken.value, process.cwd());
+      i = taken.nextIndex;
+    } else if (arg.startsWith("--log-file=")) {
+      result.logFile = resolveMaybeRelative(takeInlineValue(arg, "--log-file"), process.cwd());
     } else if (arg === "--host") {
       const taken = takeValue(i, arg);
       result.httpHost = taken.value;
@@ -219,7 +441,8 @@ function parseCliArgs(argv: string[]): ParsedArgs {
 }
 
 async function main(): Promise<void> {
-  const args = parseCliArgs(process.argv.slice(2));
+  const rawArgv = process.argv.slice(2);
+  const args = parseCliArgs(rawArgv);
 
   if (args.help) {
     printHelp();
@@ -229,6 +452,13 @@ async function main(): Promise<void> {
   if (args.version) {
     process.stdout.write(`${PACKAGE_VERSION}\n`);
     return;
+  }
+
+  if (args.detach && args.command !== "serve") {
+    throw new Error("--detach is only supported with serve --http");
+  }
+  if (args.logFile && !args.detach) {
+    throw new Error("--log-file requires --detach");
   }
 
   if (args.command === "init-config") {
@@ -395,6 +625,18 @@ async function main(): Promise<void> {
   if (args.http && args.stdio) {
     throw new Error("Cannot combine --http and --stdio");
   }
+  if (args.detach && !args.http) {
+    throw new Error("--detach requires --http (cannot detach stdio transport)");
+  }
+
+  if (args.detach && !IS_DETACH_CHILD) {
+    const logFile = args.logFile ?? getDefaultDetachLogFile(config.http.port);
+    const ready = await spawnDetachedHttpServer(rawArgv, logFile);
+    process.stdout.write(
+      `[pi-tools-mcp] Detached HTTP server ready (pid=${ready.pid}, url=${ready.url}, log=${ready.logFile})\n`,
+    );
+    return;
+  }
 
   const runtime = new PiToolRuntime(config, { cliSkillPaths: args.skillPaths });
   await runtime.initialize();
@@ -405,6 +647,13 @@ async function main(): Promise<void> {
     console.error(
       `[pi-tools-mcp] HTTP server listening at ${running.url} (serverName=${config.serverName}, mode=${config.http.stateless ? "stateless" : "stateful"}, auth=${authSummary}, cwd=${config.cwd}, pluginsDir=${config.pluginsDir})`,
     );
+    await sendDetachMessage({
+      type: "ready",
+      pid: process.pid,
+      url: running.url,
+      port: running.port,
+      host: running.host,
+    });
 
     const shutdown = async () => {
       await running.close().catch(() => {});
@@ -424,8 +673,9 @@ async function main(): Promise<void> {
   await runStdioServer(runtime);
 }
 
-main().catch((error) => {
+main().catch(async (error) => {
   const message = error instanceof Error ? error.message : String(error);
   console.error(`[pi-tools-mcp] Error: ${message}`);
+  await sendDetachMessage({ type: "error", message });
   process.exit(1);
 });
